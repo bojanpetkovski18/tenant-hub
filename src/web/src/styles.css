@@ -1,3 +1,5 @@
+/* Declared first so the CDK's resets rank below every Tailwind layer, as the CDK intends (see the end). */
+@layer cdk-resets;
 @import 'tailwindcss';
 
 /*
@@ -181,6 +183,11 @@
     @apply rounded-md border border-success/40 bg-success/10 px-4 py-3 text-sm text-fg;
   }
 
+  /* Neutral news (signed out, session ended): not an error, not a success. */
+  .th-alert-info {
+    @apply rounded-md border border-accent/40 bg-accent-soft/40 px-4 py-3 text-sm text-fg;
+  }
+
   .th-menu {
     @apply min-w-56 rounded-lg border border-border bg-surface p-1 shadow-lg;
   }
@@ -205,4 +212,24 @@
   .th-badge {
     @apply inline-flex items-center rounded-full bg-surface-2 px-2 py-0.5 text-xs font-medium text-muted;
   }
+}
+
+/*
+ * The drag-and-drop styles the CDK would add at runtime as an inline <style>, which the CSP blocks and
+ * CspSafeStyleLoader skips (D023). Copied from @angular/cdk 22.2.1 drag-drop; re-check on every CDK upgrade.
+ */
+@layer cdk-resets {
+  .cdk-drag-preview {
+    background: none;
+    border: none;
+    padding: 0;
+    color: inherit;
+    overflow: visible;
+    inset: auto;
+  }
+}
+
+.cdk-drag-placeholder *,
+.cdk-drag-preview * {
+  pointer-events: none !important;
 }

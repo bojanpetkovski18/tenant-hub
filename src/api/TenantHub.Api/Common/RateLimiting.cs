@@ -14,7 +14,10 @@ public sealed class RateLimitOptions
 
     public int AuthWindowSeconds { get; init; } = 60;
 
-    /// <summary>Invitation sends (per user) and invitation look-ups and acceptances (per client IP) per window.</summary>
+    /// <summary>
+    /// Invitation sends (per user), and invitation look-ups and acceptances and email verifications (per client IP:
+    /// links that carry a token) per window.
+    /// </summary>
     public int InvitationPermitLimit { get; init; } = 20;
 
     public int InvitationWindowSeconds { get; init; } = 60;
@@ -23,12 +26,32 @@ public sealed class RateLimitOptions
     public int DemoAuthPermitLimit { get; init; } = 5;
 
     public int DemoInvitationPermitLimit { get; init; } = 5;
+
+    /// <summary>
+    /// Password reset requests (per client IP) and verification emails sent again (per user) per window: each one
+    /// sends an email, so the limit is low and the window long.
+    /// </summary>
+    public int AccountEmailPermitLimit { get; init; } = 5;
+
+    public int AccountEmailWindowSeconds { get; init; } = 600;
+
+    /// <summary>Portal sign-in link requests per client IP per window; each contact also has a one-minute cooldown.</summary>
+    public int PortalSignInPermitLimit { get; init; } = 5;
+
+    public int PortalSignInWindowSeconds { get; init; } = 600;
+
+    /// <summary>Requests per API key per window (SPEC-V2 5.8), whichever endpoint they call.</summary>
+    public int ApiKeyPermitLimit { get; init; } = 120;
+
+    public int ApiKeyWindowSeconds { get; init; } = 60;
 }
 
 public static class RateLimiting
 {
     public const string AuthPolicy = "auth";
     public const string InvitationPolicy = "invitations";
+    public const string AccountEmailPolicy = "account-email";
+    public const string PortalSignInPolicy = "portal-sign-in";
 
     public static IServiceCollection AddAppRateLimiting(this IServiceCollection services, IConfiguration configuration)
     {
@@ -41,6 +64,12 @@ public static class RateLimiting
                 AuthWindowSeconds = options.AuthWindowSeconds,
                 InvitationPermitLimit = options.DemoInvitationPermitLimit,
                 InvitationWindowSeconds = options.InvitationWindowSeconds,
+                AccountEmailPermitLimit = options.AccountEmailPermitLimit,
+                AccountEmailWindowSeconds = options.AccountEmailWindowSeconds,
+                PortalSignInPermitLimit = options.PortalSignInPermitLimit,
+                PortalSignInWindowSeconds = options.PortalSignInWindowSeconds,
+                ApiKeyPermitLimit = options.ApiKeyPermitLimit,
+                ApiKeyWindowSeconds = options.ApiKeyWindowSeconds,
             };
         }
 
@@ -68,6 +97,16 @@ public static class RateLimiting
                 });
             };
 
+            // Every request made with an API key counts against that key; sessions are not limited here.
+            limiter.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context => context.User.KeyId() is { } key
+                ? RateLimitPartition.GetFixedWindowLimiter("key:" + key, _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = options.ApiKeyPermitLimit,
+                    Window = TimeSpan.FromSeconds(options.ApiKeyWindowSeconds),
+                    QueueLimit = 0,
+                })
+                : RateLimitPartition.GetNoLimiter("session"));
+
             // Per client IP. Per-account brute force is covered by Identity's lockout (5 failures, 15 minutes).
             // Behind a reverse proxy this needs forwarded headers (configured with the deployment, M11).
             limiter.AddPolicy(AuthPolicy, context => RateLimitPartition.GetFixedWindowLimiter(
@@ -81,17 +120,40 @@ public static class RateLimiting
 
             // Signed in: per user, so one account cannot flood inboxes from many addresses. Otherwise per client IP.
             limiter.AddPolicy(InvitationPolicy, context => RateLimitPartition.GetFixedWindowLimiter(
-                context.User.Identity?.IsAuthenticated == true
-                    ? "user:" + context.User.GetUserId()
-                    : "ip:" + (context.Connection.RemoteIpAddress?.ToString() ?? "unknown"),
+                UserOrAddress(context),
                 _ => new FixedWindowRateLimiterOptions
                 {
                     PermitLimit = options.InvitationPermitLimit,
                     Window = TimeSpan.FromSeconds(options.InvitationWindowSeconds),
                     QueueLimit = 0,
                 }));
+
+            // Every request may send an email; the reset request is also limited per account by its cooldown.
+            limiter.AddPolicy(AccountEmailPolicy, context => RateLimitPartition.GetFixedWindowLimiter(
+                UserOrAddress(context),
+                _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = options.AccountEmailPermitLimit,
+                    Window = TimeSpan.FromSeconds(options.AccountEmailWindowSeconds),
+                    QueueLimit = 0,
+                }));
+
+            // Per client IP: a sign-in link request sends an email to whoever the address belongs to.
+            limiter.AddPolicy(PortalSignInPolicy, context => RateLimitPartition.GetFixedWindowLimiter(
+                "ip:" + (context.Connection.RemoteIpAddress?.ToString() ?? "unknown"),
+                _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = options.PortalSignInPermitLimit,
+                    Window = TimeSpan.FromSeconds(options.PortalSignInWindowSeconds),
+                    QueueLimit = 0,
+                }));
         });
 
         return services;
     }
+
+    private static string UserOrAddress(HttpContext context) =>
+        context.User.Identity?.IsAuthenticated == true
+            ? "user:" + context.User.GetUserId()
+            : "ip:" + (context.Connection.RemoteIpAddress?.ToString() ?? "unknown");
 }

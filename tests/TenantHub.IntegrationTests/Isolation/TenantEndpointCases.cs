@@ -34,11 +34,47 @@ public enum CaseResource
     /// <summary>A New job created just for this request, assigned to the caller's role when known, else the Owner.</summary>
     FreshJob,
 
+    /// <summary>The organization's standing agreement (weekly, no visits).</summary>
+    Agreement,
+
+    /// <summary>An agreement created just for this request (pause, resume, end and edits change it).</summary>
+    FreshAgreement,
+
+    /// <summary>A visit generated just for this request from a new agreement (skipping uses it up).</summary>
+    FreshVisit,
+
+    /// <summary>A portal contact created just for this request, at a new client (removals use it up).</summary>
+    FreshContact,
+
+    /// <summary>An open work request created just for this request (converting and declining use it up).</summary>
+    FreshRequest,
+
+    /// <summary>A required checklist item on a new job assigned to the caller's role (edits and removals change it).</summary>
+    FreshChecklistItem,
+
+    /// <summary>The photo on the organization's standing job.</summary>
+    Photo,
+
+    /// <summary>A photo on a new job assigned to the caller's role (removals use it up).</summary>
+    FreshPhoto,
+
     /// <summary>
     /// A new organization standing in for the requested one (for deletes, which use it up): like A (A's role users,
     /// same roles) when A is requested, owned by B's Owner when B is, and a random id otherwise.
     /// </summary>
     FreshOrganization,
+
+    /// <summary>An API key created just for this request (revoking uses it up).</summary>
+    FreshApiKey,
+
+    /// <summary>The organization's standing webhook endpoint.</summary>
+    Webhook,
+
+    /// <summary>A webhook endpoint created just for this request (edits, rotation and removal change it).</summary>
+    FreshWebhook,
+
+    /// <summary>The recorded delivery of the organization's standing endpoint.</summary>
+    WebhookDelivery,
 }
 
 /// <summary>The organization and resource a case is sent to.</summary>
@@ -63,6 +99,12 @@ public sealed partial record TenantEndpointCase(string Method, string Pattern, s
 
     public Func<CaseInput, Task<object>>? Body { get; init; }
 
+    /// <summary>A query string for the call, starting with <c>?</c> (an export's required range).</summary>
+    public Func<CaseInput, string>? Query { get; init; }
+
+    /// <summary>A file upload instead of a JSON body (<c>multipart/form-data</c>, M19).</summary>
+    public Func<CaseInput, byte[]>? Upload { get; init; }
+
     /// <summary>Undoes what the call (or its Arrange) did to the shared fixture; runs after every call, whatever the answer.</summary>
     public Func<CaseInput, Task>? Restore { get; init; }
 
@@ -78,7 +120,15 @@ public sealed partial record TenantEndpointCase(string Method, string Pattern, s
         CaseResource.Client or CaseResource.FreshClient => "client-not-found",
         CaseResource.FreshMember => "member-not-found",
         CaseResource.Invitation or CaseResource.FreshInvitation => "invitation-not-found",
-        CaseResource.Job or CaseResource.FreshJob => "job-not-found",
+        CaseResource.Job or CaseResource.FreshJob or CaseResource.FreshVisit => "job-not-found",
+        CaseResource.Agreement or CaseResource.FreshAgreement => "agreement-not-found",
+        CaseResource.FreshContact => "contact-not-found",
+        CaseResource.FreshRequest => "request-not-found",
+        CaseResource.FreshChecklistItem => "checklist-item-not-found",
+        CaseResource.Photo or CaseResource.FreshPhoto => "photo-not-found",
+        CaseResource.FreshApiKey => "api-key-not-found",
+        CaseResource.Webhook or CaseResource.FreshWebhook => "webhook-not-found",
+        CaseResource.WebhookDelivery => "delivery-not-found",
         _ => throw new InvalidOperationException($"{Key} takes no id."),
     };
 
@@ -89,6 +139,15 @@ public sealed partial record TenantEndpointCase(string Method, string Pattern, s
         CaseResource.FreshMember => tenants.MemberB,
         CaseResource.Invitation or CaseResource.FreshInvitation => tenants.InvitationB,
         CaseResource.Job or CaseResource.FreshJob => tenants.JobB,
+        CaseResource.FreshVisit => tenants.VisitB,
+        CaseResource.Agreement or CaseResource.FreshAgreement => tenants.AgreementB,
+        CaseResource.FreshContact => tenants.ContactB,
+        CaseResource.FreshRequest => tenants.RequestB,
+        CaseResource.FreshChecklistItem => tenants.ChecklistItemB,
+        CaseResource.Photo or CaseResource.FreshPhoto => tenants.PhotoB,
+        CaseResource.FreshApiKey => tenants.ApiKeyB,
+        CaseResource.Webhook or CaseResource.FreshWebhook => tenants.WebhookB,
+        CaseResource.WebhookDelivery => tenants.DeliveryB,
         _ => throw new InvalidOperationException($"{Key} takes no id."),
     };
 
@@ -175,15 +234,17 @@ public sealed partial record TenantEndpointCase(string Method, string Pattern, s
                 return new { name, notes = $"Note {Guid.NewGuid():N}", version };
             },
         },
+        // Fresh clients: a refused restore would otherwise leave the standing client archived, and any later case that
+        // uses it (creating a job for it) would fail, depending on the order the matrix happens to run in.
         new("POST", "/clients/{id:guid}/archive", Permissions.ClientsWrite)
         {
-            Resource = CaseResource.Client,
+            Resource = CaseResource.FreshClient,
             Audited = true,
             Arrange = input => input.Tenants.SetArchivedAsync(input.ResourceId!.Value, archived: false),
         },
         new("POST", "/clients/{id:guid}/restore", Permissions.ClientsWrite)
         {
-            Resource = CaseResource.Client,
+            Resource = CaseResource.FreshClient,
             Audited = true,
             Arrange = input => input.Tenants.SetArchivedAsync(input.ResourceId!.Value, archived: true),
         },
@@ -235,8 +296,217 @@ public sealed partial record TenantEndpointCase(string Method, string Pattern, s
             Audited = true,
         },
 
+        // The board (SPEC-V2 7, M17): reading it, and a move.
+        new("GET", "/board", Permissions.JobsRead),
+        new("POST", "/jobs/{id:guid}/schedule", Permissions.JobsManage)
+        {
+            Resource = CaseResource.FreshJob,
+            Audited = true,
+            Body = async input =>
+            {
+                var details = await input.Tenants.JobDetailsAsync(input.ResourceId!.Value);
+                return new
+                {
+                    assigneeUserId = details.AssigneeUserId,
+                    scheduledOn = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(3),
+                    version = await input.Tenants.JobVersionAsync(input.ResourceId!.Value),
+                };
+            },
+        },
+
+        // The proof of the work (SPEC-V2 7, M19): the checklist and photos. Changes go to jobs assigned to the caller.
+        new("GET", "/jobs/{id:guid}/checklist", Permissions.JobsRead) { Resource = CaseResource.Job },
+        new("POST", "/jobs/{id:guid}/checklist", Permissions.JobsWork)
+        {
+            Resource = CaseResource.FreshJob,
+            Audited = true,
+            Body = _ => Task.FromResult<object>(new { text = "Wipe the counters", required = true }),
+        },
+        new("PUT", "/jobs/{id:guid}/checklist/{itemId:guid}", Permissions.JobsWork)
+        {
+            Resource = CaseResource.FreshChecklistItem,
+            Audited = true,
+            Body = _ => Task.FromResult<object>(new { done = true }),
+        },
+        new("DELETE", "/jobs/{id:guid}/checklist/{itemId:guid}", Permissions.JobsWork)
+        {
+            Resource = CaseResource.FreshChecklistItem,
+            Audited = true,
+        },
+        new("GET", "/jobs/{id:guid}/photos", Permissions.JobsRead) { Resource = CaseResource.Job },
+        new("POST", "/jobs/{id:guid}/photos", Permissions.JobsWork)
+        {
+            Resource = CaseResource.FreshJob,
+            Allowed = HttpStatusCode.Created,
+            Audited = true,
+            Upload = _ => TestImages.Jpeg(),
+        },
+        new("GET", "/jobs/{id:guid}/photos/{photoId:guid}", Permissions.JobsRead) { Resource = CaseResource.Photo },
+        new("GET", "/jobs/{id:guid}/photos/{photoId:guid}/thumbnail", Permissions.JobsRead) { Resource = CaseResource.Photo },
+        new("DELETE", "/jobs/{id:guid}/photos/{photoId:guid}", Permissions.JobsWork)
+        {
+            Resource = CaseResource.FreshPhoto,
+            Allowed = HttpStatusCode.NoContent,
+            Audited = true,
+        },
+
+        // Visits of agreements (SPEC-V2 7, M16).
+        new("POST", "/jobs/{id:guid}/quote", Permissions.PortalManage)
+        {
+            // The job's client (the standing one) has an active contact; the quote needs an amount.
+            Resource = CaseResource.FreshJob,
+            Audited = true,
+            Arrange = input => input.Tenants.SetQuotedAmountAsync(input.ResourceId!.Value, 180m),
+        },
+        new("POST", "/jobs/{id:guid}/skip", Permissions.AgreementsManage)
+        {
+            Resource = CaseResource.FreshVisit,
+            Audited = true,
+        },
+
+        // Agreements (SPEC-V2 7, M16). The start is two days out, so it is "today or later" in every time zone.
+        new("GET", "/agreements/", Permissions.AgreementsRead),
+        new("POST", "/agreements/", Permissions.AgreementsManage)
+        {
+            Allowed = HttpStatusCode.Created,
+            Audited = true,
+            Body = input => Task.FromResult<object>(new
+            {
+                clientId = input.Tenants.ClientIn(input.OrganizationId),
+                title = $"Matrix agreement {Guid.NewGuid():N}",
+                recurrence = new { kind = "weekly", interval = 1, weekdays = new[] { "tuesday" } },
+                startsOn = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(2),
+            }),
+        },
+        new("POST", "/agreements/preview", Permissions.AgreementsRead)
+        {
+            NotAuditedBecause = "a preview: it computes the next dates and saves nothing",
+            Body = _ => Task.FromResult<object>(new { recurrence = new { kind = "monthlyByDay", interval = 1, lastDay = true } }),
+        },
+        new("GET", "/agreements/{id:guid}", Permissions.AgreementsRead) { Resource = CaseResource.Agreement },
+        new("PUT", "/agreements/{id:guid}", Permissions.AgreementsManage)
+        {
+            Resource = CaseResource.FreshAgreement,
+            Audited = true,
+            Body = async input =>
+            {
+                var (agreement, version) = await input.Tenants.AgreementStateAsync(input.ResourceId!.Value);
+                return new
+                {
+                    title = agreement?.Title ?? "Unknown agreement",
+                    description = $"Note {Guid.NewGuid():N}",
+                    recurrence = new { kind = "weekly", interval = 1, weekdays = new[] { "monday" } },
+                    startsOn = agreement?.StartsOn ?? DateOnly.FromDateTime(DateTime.UtcNow).AddDays(7),
+                    estimatedMinutes = agreement?.EstimatedMinutes,
+                    version,
+                };
+            },
+        },
+        new("POST", "/agreements/{id:guid}/pause", Permissions.AgreementsManage) { Resource = CaseResource.FreshAgreement, Audited = true },
+        new("POST", "/agreements/{id:guid}/resume", Permissions.AgreementsManage)
+        {
+            Resource = CaseResource.FreshAgreement,
+            Audited = true,
+            Arrange = input => input.Tenants.SetPausedAsync(input.ResourceId!.Value),
+        },
+        new("POST", "/agreements/{id:guid}/end", Permissions.AgreementsManage) { Resource = CaseResource.FreshAgreement, Audited = true },
+
+        // Portal contacts (M18). Adding uses a new client each time: a client has at most five contacts.
+        new("GET", "/clients/{id:guid}/contacts", Permissions.ClientsRead) { Resource = CaseResource.Client },
+        new("POST", "/clients/{id:guid}/contacts", Permissions.PortalManage)
+        {
+            Resource = CaseResource.FreshClient,
+            Allowed = HttpStatusCode.Created,
+            Audited = true,
+            Body = _ => Task.FromResult<object>(new { name = "Dana Reyes", email = $"dana-{Guid.NewGuid():N}@client.example" }),
+        },
+        new("DELETE", "/contacts/{id:guid}", Permissions.PortalManage)
+        {
+            Resource = CaseResource.FreshContact,
+            Allowed = HttpStatusCode.NoContent,
+            Audited = true,
+        },
+
+        // The Requests inbox (M18).
+        new("GET", "/requests/", Permissions.PortalManage),
+        new("GET", "/requests/open-count", Permissions.PortalManage),
+        new("POST", "/requests/{id:guid}/convert", Permissions.PortalManage)
+        {
+            Resource = CaseResource.FreshRequest,
+            Audited = true,
+            Body = input => Task.FromResult<object>(new { title = $"From a request {Guid.NewGuid():N}", clientId = input.Tenants.ClientIn(input.OrganizationId), priority = "normal" }),
+        },
+        new("POST", "/requests/{id:guid}/decline", Permissions.PortalManage)
+        {
+            Resource = CaseResource.FreshRequest,
+            Audited = true,
+            Body = _ => Task.FromResult<object>(new { reason = "Not a service we offer" }),
+        },
+
+        // Notifications (SPEC-V2 7, M20): every member's own.
+        new("GET", "/notifications/", Permissions.OrgRead),
+        new("POST", "/notifications/read", Permissions.OrgRead)
+        {
+            NotAuditedBecause = "marks the caller's own notifications as read: a person's reading state, not the organization's data",
+            Body = _ => Task.FromResult<object>(new { all = true }),
+        },
+
         new("GET", "/audit/", Permissions.AuditRead),
         new("GET", "/dashboard", Permissions.OrgRead),
+
+        // Exports (SPEC-V2 7, M21): CSV, streamed; the audit export needs its range.
+        new("GET", "/jobs/export", Permissions.JobsRead),
+        new("GET", "/audit/export", Permissions.AuditRead)
+        {
+            Query = _ => $"?from={DateTime.UtcNow.AddDays(-30):yyyy-MM-dd}&to={DateTime.UtcNow.AddDays(1):yyyy-MM-dd}",
+        },
+
+        // Integrations (SPEC-V2 7, M21): Owners and Admins, on the Business plan.
+        new("GET", "/api-keys/", Permissions.IntegrationsManage),
+        new("POST", "/api-keys/", Permissions.IntegrationsManage)
+        {
+            Audited = true,
+            Body = _ => Task.FromResult<object>(new { name = "Matrix key", access = "readOnly" }),
+        },
+        new("DELETE", "/api-keys/{id:guid}", Permissions.IntegrationsManage)
+        {
+            Resource = CaseResource.FreshApiKey,
+            Allowed = HttpStatusCode.NoContent,
+            Audited = true,
+        },
+        new("GET", "/webhooks/", Permissions.IntegrationsManage),
+        new("POST", "/webhooks/", Permissions.IntegrationsManage)
+        {
+            Audited = true,
+            Arrange = input => input.Tenants.TrimWebhooksAsync(input.OrganizationId),
+            Body = _ => Task.FromResult<object>(new { url = "https://hooks.example/matrix", events = new[] { "job.created" } }),
+        },
+        new("PUT", "/webhooks/{id:guid}", Permissions.IntegrationsManage)
+        {
+            Resource = CaseResource.FreshWebhook,
+            Audited = true,
+            Body = _ => Task.FromResult<object>(new { url = $"https://hooks.example/{Guid.NewGuid():N}", events = new[] { "job.created", "job.assigned" } }),
+        },
+        new("DELETE", "/webhooks/{id:guid}", Permissions.IntegrationsManage)
+        {
+            Resource = CaseResource.FreshWebhook,
+            Allowed = HttpStatusCode.NoContent,
+            Audited = true,
+        },
+        new("POST", "/webhooks/{id:guid}/rotate-secret", Permissions.IntegrationsManage) { Resource = CaseResource.FreshWebhook, Audited = true },
+        new("GET", "/webhooks/{id:guid}/deliveries", Permissions.IntegrationsManage) { Resource = CaseResource.Webhook },
+        new("POST", "/webhooks/{id:guid}/deliveries/{deliveryId:guid}/redeliver", Permissions.IntegrationsManage)
+        {
+            Resource = CaseResource.WebhookDelivery,
+            Allowed = HttpStatusCode.Accepted,
+            Audited = true,
+        },
+        new("POST", "/webhooks/{id:guid}/test", Permissions.IntegrationsManage)
+        {
+            Resource = CaseResource.Webhook,
+            Allowed = HttpStatusCode.Accepted,
+            Audited = true,
+        },
 
         // Test-only endpoints (ApiFactory): the 403 path, and the guard stopping a deliberate bug (500).
         new("GET", ApiFactory.OwnerOnlyPattern, Permissions.BillingManage),
@@ -263,6 +533,18 @@ public sealed partial record TenantEndpointCase(string Method, string Pattern, s
             CaseResource.FreshInvitation => await tenants.CreateInvitationAsync(organizationId),
             CaseResource.Job => tenants.JobIn(organizationId),
             CaseResource.FreshJob => await tenants.CreateJobAsync(organizationId, caller),
+            CaseResource.Agreement => tenants.AgreementIn(organizationId),
+            CaseResource.FreshAgreement => await tenants.CreateAgreementAsync(organizationId),
+            CaseResource.FreshVisit => await tenants.CreateVisitAsync(organizationId),
+            CaseResource.FreshContact => await tenants.CreateContactAsync(organizationId),
+            CaseResource.FreshRequest => await tenants.CreateRequestAsync(organizationId),
+            CaseResource.FreshChecklistItem => await tenants.CreateChecklistItemAsync(organizationId, assignTo: caller),
+            CaseResource.Photo => tenants.PhotoIn(organizationId),
+            CaseResource.FreshPhoto => await tenants.CreatePhotoAsync(organizationId, assignTo: caller),
+            CaseResource.FreshApiKey => (await tenants.CreateApiKeyAsync(organizationId)).Id,
+            CaseResource.Webhook => tenants.WebhookIn(organizationId),
+            CaseResource.FreshWebhook => await tenants.CreateWebhookAsync(organizationId),
+            CaseResource.WebhookDelivery => tenants.DeliveryIn(organizationId),
             _ => null,
         };
         var input = new CaseInput(tenants, organizationId, resourceId);
@@ -281,23 +563,36 @@ public sealed partial record TenantEndpointCase(string Method, string Pattern, s
 
     public async Task<HttpResponseMessage> SendAsync(BrowserClient client, CaseInput input)
     {
-        var path = $"/api/orgs/{input.OrganizationId}{IdSegment().Replace(Pattern, input.ResourceId?.ToString() ?? "")}";
+        // Two ids (a job's checklist item or photo, an endpoint's delivery): the first is the parent, the second the resource.
+        var ids = IdSegment().Count(Pattern);
+        var segment = 0;
+        var path = $"/api/orgs/{input.OrganizationId}" + IdSegment().Replace(Pattern, _ =>
+            ids == 2 && segment++ == 0 && input.ResourceId is { } resource
+                ? input.Tenants.ParentForRoute(input.OrganizationId, resource).ToString()
+                : input.ResourceId?.ToString() ?? "");
         if (Pattern == ApiFactory.IsolationViolationPattern)
         {
             path += $"?targetOrganizationId={input.Tenants.OrgB}";
         }
 
+        if (Query is not null)
+        {
+            path += Query(input);
+        }
+
         var body = Body is null ? new { } : await Body(input);
         var ct = TestContext.Current.CancellationToken;
-        var response = Method switch
-        {
-            "GET" => await client.Http.GetAsync(path, ct),
-            "POST" => await client.PostJsonAsync(path, body),
-            "PUT" => await client.SendJsonAsync(HttpMethod.Put, path, body),
-            "PATCH" => await client.PatchJsonAsync(path, body),
-            "DELETE" => await client.SendJsonAsync(HttpMethod.Delete, path, Body is null ? null : body),
-            _ => throw new NotSupportedException(Method),
-        };
+        var response = Upload is not null
+            ? await client.UploadAsync(path, Upload(input))
+            : Method switch
+            {
+                "GET" => await client.Http.GetAsync(path, ct),
+                "POST" => await client.PostJsonAsync(path, body),
+                "PUT" => await client.SendJsonAsync(HttpMethod.Put, path, body),
+                "PATCH" => await client.PatchJsonAsync(path, body),
+                "DELETE" => await client.SendJsonAsync(HttpMethod.Delete, path, Body is null ? null : body),
+                _ => throw new NotSupportedException(Method),
+            };
 
         if (Restore is not null)
         {

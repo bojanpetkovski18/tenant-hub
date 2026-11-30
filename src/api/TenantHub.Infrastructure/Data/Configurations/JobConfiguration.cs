@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
+using TenantHub.Domain.Agreements;
 using TenantHub.Domain.Clients;
 using TenantHub.Domain.Jobs;
 using TenantHub.Domain.Memberships;
@@ -10,6 +11,8 @@ namespace TenantHub.Infrastructure.Data.Configurations;
 
 internal sealed class JobConfiguration : IEntityTypeConfiguration<Job>
 {
+    public const string OccurrenceIndex = "ux_jobs_agreement_occurrence";
+
     public void Configure(EntityTypeBuilder<Job> job)
     {
         job.ToTable("jobs");
@@ -57,5 +60,43 @@ internal sealed class JobConfiguration : IEntityTypeConfiguration<Job>
             .HasForeignKey(j => new { j.OrganizationId, j.AssigneeUserId })
             .OnDelete(DeleteBehavior.NoAction);
         job.HasOne<AppUser>().WithMany().HasForeignKey(j => j.CreatedByUserId).OnDelete(DeleteBehavior.Restrict);
+
+        // The quote's approval (SPEC-V2 5.4). The deciding contact is one of the job's organization (composite key);
+        // contacts are never deleted while their client has jobs, so NO ACTION never blocks anything but a bug.
+        job.Property(j => j.ApprovalStatus).HasConversion<string>().HasMaxLength(20);
+        job.Property(j => j.ApprovedAmount).HasColumnType("numeric(12,2)");
+        job.Property(j => j.ApprovalComment).HasMaxLength(JobQuotes.CommentMaxLength);
+        job.HasOne<AppUser>().WithMany().HasForeignKey(j => j.ApprovalSentByUserId).OnDelete(DeleteBehavior.Restrict);
+        job.HasOne<ClientContact>().WithMany()
+            .HasForeignKey(j => new { j.OrganizationId, j.ApprovalDecidedByContactId })
+            .HasPrincipalKey(c => new { c.OrganizationId, c.Id })
+            .OnDelete(DeleteBehavior.NoAction);
+
+        // Visits of agreements (SPEC-V2 8): each occurrence once per agreement, whatever runs generation and however
+        // often (the backstop under the organization lock, D041). Also the index of the composite foreign key.
+        job.Property(j => j.OccurrenceOn).HasColumnType("date");
+        job.HasIndex(j => new { j.OrganizationId, j.AgreementId, j.OccurrenceOn })
+            .IsUnique()
+            .HasFilter("agreement_id IS NOT NULL")
+            .HasDatabaseName(OccurrenceIndex);
+        job.HasOne<Agreement>().WithMany()
+            .HasForeignKey(j => new { j.OrganizationId, j.AgreementId })
+            .HasPrincipalKey(a => new { a.OrganizationId, a.Id })
+            .OnDelete(DeleteBehavior.NoAction);
+
+        // The checklist belongs to the job (SPEC-V2 5.6): loaded with it where its rules apply, deleted with it.
+        job.HasMany(j => j.Checklist).WithOne()
+            .HasForeignKey(i => new { i.OrganizationId, i.JobId })
+            .HasPrincipalKey(j => new { j.OrganizationId, j.Id })
+            .OnDelete(DeleteBehavior.Cascade);
+        job.Navigation(j => j.Checklist).UsePropertyAccessMode(PropertyAccessMode.Field);
+
+        // The client's sign-off (SPEC-V2 5.6), by a contact of the job's organization.
+        job.Property(j => j.ClientFeedback).HasConversion<string>().HasMaxLength(20);
+        job.Property(j => j.ClientFeedbackText).HasMaxLength(ClientFeedbacks.TextMaxLength);
+        job.HasOne<ClientContact>().WithMany()
+            .HasForeignKey(j => new { j.OrganizationId, j.ClientFeedbackByContactId })
+            .HasPrincipalKey(c => new { c.OrganizationId, c.Id })
+            .OnDelete(DeleteBehavior.NoAction);
     }
 }

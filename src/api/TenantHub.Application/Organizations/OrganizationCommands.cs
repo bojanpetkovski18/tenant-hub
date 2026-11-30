@@ -1,6 +1,9 @@
 using Microsoft.EntityFrameworkCore;
 using TenantHub.Application.Abstractions;
+using TenantHub.Application.Agreements;
 using TenantHub.Application.Demo;
+using TenantHub.Application.Jobs;
+using TenantHub.Domain.Notifications;
 using TenantHub.Domain.Organizations;
 
 namespace TenantHub.Application.Organizations;
@@ -19,20 +22,32 @@ public sealed class OrganizationCommands(
     IDatabaseLocks locks,
     PlanLimitsCheck limits,
     GetOrganizationQuery overview,
-    DemoProtection demo)
+    DemoProtection demo,
+    IOutbox outbox,
+    IRecurringWork recurring,
+    TimeProvider time)
 {
-    public async Task<OrganizationOverview> UpdateSettingsAsync(string? name, string? timeZone, CancellationToken cancellationToken)
+    public async Task<OrganizationOverview> UpdateSettingsAsync(string? name, string? timeZone, int? dailyCapacityMinutes, CancellationToken cancellationToken)
     {
         var organization = await LoadAsync(cancellationToken);
-        if (organization.UpdateSettings(name, timeZone))
+        var zone = organization.TimeZone;
+        if (organization.UpdateSettings(name, timeZone, dailyCapacityMinutes))
         {
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
             await db.SaveChangesAsync(cancellationToken);
+            // The digest is at 07:00 where the organization is (SPEC-V2 5.7): a new zone moves it.
+            if (organization.TimeZone != zone)
+            {
+                await recurring.ScheduleDigestAsync(organization.Id, DigestSchedule.Next(organization.TimeZone, time.GetUtcNow()), cancellationToken);
+            }
+
+            await transaction.CommitAsync(cancellationToken);
         }
 
         return await overview.HandleAsync(cancellationToken);
     }
 
-    public async Task<OrganizationOverview> ChangePlanAsync(Plan? plan, CancellationToken cancellationToken)
+    public async Task<OrganizationOverview> ChangePlanAsync(Plan? plan, bool confirmFeatureLoss, CancellationToken cancellationToken)
     {
         if (plan is not { } target)
         {
@@ -42,7 +57,8 @@ public sealed class OrganizationCommands(
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         await locks.LockOrganizationAsync(tenant.OrganizationId!.Value, cancellationToken);
         var organization = await LoadAsync(cancellationToken);
-        if (organization.ChangePlan(target, await limits.UsageAsync(cancellationToken)))
+        var usage = await limits.UsageAsync(cancellationToken);
+        if (organization.ChangePlan(target, usage, await limits.FeaturesInUseAsync(cancellationToken), confirmFeatureLoss))
         {
             await db.SaveChangesAsync(cancellationToken);
         }
@@ -66,6 +82,9 @@ public sealed class OrganizationCommands(
         }
 
         var members = await db.Memberships.CountAsync(m => m.RemovedAt == null, cancellationToken);
+        // The photos' files go after the commit, the whole folder at once (D043); the message is not the organization's,
+        // so the cascade does not take it along.
+        outbox.Add(FileCleanup.Type, new FileCleanup([], organization.Id));
         db.Organizations.Remove(organization);
         await db.SaveChangesAsync(cancellationToken);
         return new DeletedOrganization(organization.Id, organization.Slug, members);

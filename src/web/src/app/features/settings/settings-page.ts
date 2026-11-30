@@ -12,8 +12,9 @@ import {
   viewChild,
 } from '@angular/core';
 import { NonNullableFormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
-import { ActivatedRoute, Router } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiProblem, LimitName, PlanLimitDetail, toApiProblem } from '../../core/http/api-problem';
+import { CurrentOrganizationStore } from '../../core/session/current-organization.store';
 import { SessionStore } from '../../core/session/session.store';
 import { focusFirstInvalid } from '../../shared/forms/focus-first-invalid';
 import { applyProblem, controlError } from '../../shared/forms/server-errors';
@@ -23,11 +24,16 @@ import { EmptyState, ErrorState } from '../../shared/ui/states';
 import { UsageMeters } from '../../shared/ui/usage-meters';
 import {
   OrganizationOverview,
+  PlanFeature,
   PlanLimits,
   PlanName,
   SettingsApi,
+  amountText,
+  featureLabels,
+  formatBytes,
   limitLabels,
   limitNames,
+  planFeatures,
   planLabels,
 } from './settings.api';
 
@@ -38,13 +44,19 @@ const messages = {
     maxlength: 'Use at most 80 characters.',
   },
   timeZone: { required: 'Choose a time zone.' },
+  dailyCapacityHours: {
+    required: 'Enter the hours of a working day.',
+    min: 'Use at least an hour.',
+    max: 'Use at most 24 hours.',
+  },
 } as const;
 
 export { usageText } from '../../shared/plan/plan';
 
 /** One line per limit that blocks a downgrade: "Seats: 4 in use, Free allows 3". */
 export function blockingText(detail: PlanLimitDetail, target: string): string {
-  return `${limitLabels[detail.limit].title}: ${detail.usage} in use, ${target} allows ${detail.allowed}`;
+  const amount = (n: number) => amountText(detail.limit, n);
+  return `${limitLabels[detail.limit].title}: ${amount(detail.usage)} in use, ${target} allows ${amount(detail.allowed)}`;
 }
 
 /**
@@ -54,10 +66,18 @@ export function blockingText(detail: PlanLimitDetail, target: string): string {
  */
 @Component({
   selector: 'app-settings-page',
-  imports: [ReactiveFormsModule, EmptyState, ErrorState, UsageMeters],
+  imports: [ReactiveFormsModule, RouterLink, EmptyState, ErrorState, UsageMeters],
   template: `
     <div class="max-w-3xl space-y-6">
       <h1 class="text-2xl font-semibold tracking-tight">Settings</h1>
+      @if (canIntegrate()) {
+        <a [routerLink]="['integrations']" class="th-card block hover:border-accent">
+          <span class="font-medium">Integrations</span>
+          <span class="block text-sm text-muted"
+            >API keys and webhooks: connect other systems to this organization.</span
+          >
+        </a>
+      }
 
       @if (!canManage() && !canBill()) {
         <app-empty-state
@@ -116,6 +136,29 @@ export function blockingText(detail: PlanLimitDetail, target: string): string {
                   <p id="org-zone-error" class="th-field-error">{{ message }}</p>
                 }
               </div>
+              <div>
+                <label class="th-label" for="org-capacity">Hours in a working day</label>
+                <input
+                  id="org-capacity"
+                  class="th-input max-w-32"
+                  type="number"
+                  inputmode="decimal"
+                  min="1"
+                  max="24"
+                  step="0.25"
+                  formControlName="dailyCapacityHours"
+                  [attr.aria-invalid]="!!error('dailyCapacityHours')"
+                  [attr.aria-describedby]="
+                    error('dailyCapacityHours') ? 'org-capacity-error' : 'org-capacity-hint'
+                  "
+                />
+                <p id="org-capacity-hint" class="th-hint">
+                  The board marks a person's day when its planned work is more than this.
+                </p>
+                @if (error('dailyCapacityHours'); as message) {
+                  <p id="org-capacity-error" class="th-field-error">{{ message }}</p>
+                }
+              </div>
               <button type="submit" class="th-button" [disabled]="saving()">
                 {{ saving() ? 'Saving…' : 'Save changes' }}
               </button>
@@ -164,6 +207,16 @@ export function blockingText(detail: PlanLimitDetail, target: string): string {
                 <ul class="mt-2 flex-1 space-y-1 text-sm text-muted">
                   @for (limit of limitNames; track limit) {
                     <li>{{ allowance(limit, option.limits) }}</li>
+                  }
+                  @for (feature of planFeatures; track feature) {
+                    <li>
+                      @if (option.features.includes(feature)) {
+                        {{ featureLabels[feature] }}
+                      } @else {
+                        <span class="line-through decoration-1">{{ featureLabels[feature] }}</span>
+                        <span class="sr-only"> (not included)</span>
+                      }
+                    </li>
                   }
                 </ul>
                 @if (canBill() && option.plan !== org.plan) {
@@ -239,12 +292,18 @@ export class SettingsPage {
   protected readonly planLabels = planLabels;
   protected readonly limitLabels = limitLabels;
   protected readonly limitNames = limitNames;
+  protected readonly planFeatures = planFeatures;
+  protected readonly featureLabels = featureLabels;
   protected readonly timeZones = timeZoneOptions();
 
   private readonly membership = computed(() => this.session.membershipBySlug(this.slug()));
+  private readonly currentOrganization = inject(CurrentOrganizationStore);
   protected readonly canManage = computed(() => this.session.can(this.slug(), 'org.manage'));
   protected readonly canBill = computed(() => this.session.can(this.slug(), 'billing.manage'));
   protected readonly canDelete = computed(() => this.session.can(this.slug(), 'org.delete'));
+  protected readonly canIntegrate = computed(() =>
+    this.session.can(this.slug(), 'integrations.manage'),
+  );
 
   protected readonly overview = signal<OrganizationOverview | null>(null);
   protected readonly loadError = signal<ApiProblem | null>(null);
@@ -269,6 +328,8 @@ export class SettingsPage {
   protected readonly form = inject(NonNullableFormBuilder).group({
     name: ['', [Validators.required, Validators.minLength(2), Validators.maxLength(80)]],
     timeZone: ['', Validators.required],
+    // Hours here, minutes in the API (60 to 1440, SPEC-V2 5).
+    dailyCapacityHours: [8, [Validators.required, Validators.min(1), Validators.max(24)]],
   });
 
   constructor() {
@@ -285,6 +346,11 @@ export class SettingsPage {
 
   protected allowance(limit: LimitName, limits: PlanLimits): string {
     const allowed = limits[limit];
+    if (limit === 'storage') {
+      return allowed === null
+        ? 'Unlimited photo storage'
+        : `${formatBytes(allowed)} of photo storage`;
+    }
     return allowed === null
       ? `Unlimited ${limitLabels[limit].unit(2)}`
       : `${allowed.toLocaleString('en-US')} ${limitLabels[limit].unit(allowed)}`;
@@ -318,8 +384,14 @@ export class SettingsPage {
     }
     this.saving.set(true);
     try {
-      const { name, timeZone } = this.form.getRawValue();
-      this.show(await this.api.update(this.membership()!.organizationId, name, timeZone));
+      const { name, timeZone, dailyCapacityHours } = this.form.getRawValue();
+      this.show(
+        await this.api.update(this.membership()!.organizationId, {
+          name,
+          timeZone,
+          dailyCapacityMinutes: Math.round(dailyCapacityHours * 60),
+        }),
+      );
       this.saved.set(true);
       // The switcher and the picker show the name from the session.
       await this.session.load();
@@ -349,7 +421,9 @@ export class SettingsPage {
       this.planDone.set(`You are now on the ${planLabels[plan]} plan.`);
     } catch (error) {
       const problem = toApiProblem(error);
-      if (problem.code === 'plan-downgrade-blocked' && problem.blocking) {
+      if (problem.code === 'plan-feature-loss' && problem.features) {
+        await this.confirmFeatureLoss(plan, problem.features);
+      } else if (problem.code === 'plan-downgrade-blocked' && problem.blocking) {
         this.planError.set({ target: plan, blocking: problem.blocking });
       } else {
         this.planDone.set(null);
@@ -358,6 +432,29 @@ export class SettingsPage {
       }
     } finally {
       this.planBusy.set(false);
+    }
+  }
+
+  /**
+   * The downgrade would turn off features in use (US-52): say which, and that the data stays; switch only when the
+   * Owner confirms.
+   */
+  private async confirmFeatureLoss(plan: PlanName, features: readonly string[]): Promise<void> {
+    const names = features.map((f) => featureLabels[f as PlanFeature] ?? f).join(' and ');
+    const confirmed = await this.confirm.ask({
+      title: `Turn off ${names}?`,
+      message: `The ${planLabels[plan]} plan does not include ${names}, which your organization uses. Client contacts lose access to the portal; everything is kept and comes back if you change the plan again.`,
+      confirmLabel: `Switch to ${planLabels[plan]}`,
+      danger: true,
+    });
+    if (!confirmed) {
+      return;
+    }
+    try {
+      this.show(await this.api.changePlan(this.membership()!.organizationId, plan, true));
+      this.planDone.set(`You are now on the ${planLabels[plan]} plan; ${names} is off.`);
+    } catch (error) {
+      this.loadError.set(toApiProblem(error));
     }
   }
 
@@ -385,8 +482,13 @@ export class SettingsPage {
 
   private show(overview: OrganizationOverview): void {
     this.overview.set(overview);
+    this.currentOrganization.replace(overview);
     if (!this.form.dirty || this.saved()) {
-      this.form.reset({ name: overview.name, timeZone: overview.timeZone });
+      this.form.reset({
+        name: overview.name,
+        timeZone: overview.timeZone,
+        dailyCapacityHours: overview.dailyCapacityMinutes / 60,
+      });
     }
   }
 

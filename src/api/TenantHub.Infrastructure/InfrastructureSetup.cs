@@ -3,10 +3,19 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using TenantHub.Application.Abstractions;
+using TenantHub.Application.Accounts;
+using TenantHub.Application.Agreements;
 using TenantHub.Application.Demo;
+using TenantHub.Application.Integrations;
+using TenantHub.Application.Jobs;
+using TenantHub.Application.Notifications;
+using TenantHub.Application.Portal;
+using TenantHub.Infrastructure.Background;
 using TenantHub.Infrastructure.Data;
 using TenantHub.Infrastructure.Email;
+using TenantHub.Infrastructure.Files;
 using TenantHub.Infrastructure.Identity;
+using TenantHub.Infrastructure.Integrations;
 using TenantHub.Infrastructure.Seed;
 
 namespace TenantHub.Infrastructure;
@@ -28,7 +37,43 @@ public static class InfrastructureSetup
         services.AddScoped<DemoReset>();
         services.AddScoped<IDemoAccounts, DemoAccounts>();
         services.AddAppEmail(configuration, demo);
+        // Photos (D043): files on a local directory, decoded and re-encoded by SkiaSharp.
+        services.AddSingleton(configuration.GetSection(FileStoreOptions.Section).Get<FileStoreOptions>() ?? new FileStoreOptions());
+        services.AddSingleton<IFileStore, LocalFileStore>();
+        services.AddSingleton<IPhotoProcessor, SkiaPhotoProcessor>();
+        // Webhooks (SPEC-V2 5.8): one guarded client for the process; WebhookAddresses comes from the Api, which knows
+        // whether this is Development (the only place a local receiver is allowed).
+        services.AddSingleton(configuration.GetSection(WebhookOptions.Section).Get<WebhookOptions>() ?? new WebhookOptions());
+        services.AddSingleton<IHostResolver, DnsHostResolver>();
+        services.AddSingleton<IWebhookSender, GuardedWebhookSender>();
+        services.AddSingleton<IWebhookSecretProtector, WebhookSecretProtector>();
+        services.AddBackgroundWork(configuration, demo);
         return services;
+    }
+
+    /// <summary>The outbox and the scheduler (D039). The hosted services that drive them live in the Api project.</summary>
+    private static void AddBackgroundWork(this IServiceCollection services, IConfiguration configuration, DemoMode demo)
+    {
+        services.AddSingleton(configuration.GetSection(OutboxOptions.Section).Get<OutboxOptions>() ?? new OutboxOptions());
+        services.AddSingleton<OutboxSignal>();
+        services.AddScoped<IOutbox, Outbox>();
+        services.AddSingleton<OutboxDispatcher>();
+        services.AddSingleton<Scheduler>();
+        services.AddOutboxHandler<EmailOutboxHandler>(
+            AccountEmails.PasswordReset, AccountEmails.Verification, PortalEmails.Invitation, PortalEmails.SignIn, NotificationEmails.Message);
+        services.AddOutboxHandler<NotificationFanOutHandler>(NotificationRequest.FanOut);
+        services.AddOutboxHandler<FileCleanupHandler>(FileCleanup.Type);
+        services.AddOutboxHandler<WebhookFanOutHandler>(WebhookEventMessage.FanOut);
+        services.AddOutboxHandler<WebhookDeliveryHandler>(WebhookDeliveryMessage.Deliver);
+        services.AddScheduledTask<OutboxRetentionTask>(OutboxRetentionTask.Name);
+        services.AddScheduledTask<FileSweepTask>(FileSweepTask.Name);
+        services.AddScheduledTask<OverdueDigestTask>(OverdueDigest.TaskName, perOrganization: true);
+        services.AddScheduledTask<AgreementGenerationTask>(IRecurringWork.DailyGeneration, perOrganization: true);
+        services.AddScoped<IRecurringWork, RecurringWork>();
+        if (demo.Enabled)
+        {
+            services.AddScheduledTask<DemoResetTask>(DemoResetTask.Name);
+        }
     }
 
     /// <summary><c>DEMO_MODE</c> and <c>DEMO_RESET_INTERVAL_HOURS</c>; demo mode cannot start without the demo password.</summary>
@@ -85,6 +130,10 @@ public static class InfrastructureSetup
                 options.Lockout.MaxFailedAccessAttempts = 5;
                 options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(15);
                 options.Lockout.AllowedForNewUsers = true;
+                // Reset and verification tokens read the injected clock and carry the user id (D039).
+                options.Tokens.PasswordResetTokenProvider = AccountTokenProvider.ProviderName;
+                options.Tokens.EmailConfirmationTokenProvider = AccountTokenProvider.ProviderName;
             })
-            .AddEntityFrameworkStores<AppDbContext>();
+            .AddEntityFrameworkStores<AppDbContext>()
+            .AddTokenProvider<AccountTokenProvider>(AccountTokenProvider.ProviderName);
 }

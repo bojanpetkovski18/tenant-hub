@@ -29,13 +29,51 @@ const overview = (overrides: Partial<OrganizationOverview> = {}): OrganizationOv
   slug: 'brightline',
   plan: 'free',
   timeZone: 'Europe/Amsterdam',
+  dailyCapacityMinutes: 480,
   createdAt: '2026-10-01T09:00:00Z',
-  usage: { seats: 3, activeClients: 20, openJobs: 12 },
-  limits: { seats: 3, activeClients: 25, openJobs: 50 },
+  usage: { seats: 3, activeClients: 20, openJobs: 12, activeAgreements: 1, storage: 52_428_800 },
+  limits: {
+    seats: 3,
+    activeClients: 25,
+    openJobs: 50,
+    activeAgreements: 3,
+    storage: 100 * 1024 ** 2,
+  },
+  features: [],
   plans: [
-    { plan: 'free', limits: { seats: 3, activeClients: 25, openJobs: 50 } },
-    { plan: 'team', limits: { seats: 10, activeClients: 500, openJobs: 2000 } },
-    { plan: 'business', limits: { seats: 50, activeClients: null, openJobs: null } },
+    {
+      plan: 'free',
+      limits: {
+        seats: 3,
+        activeClients: 25,
+        openJobs: 50,
+        activeAgreements: 3,
+        storage: 100 * 1024 ** 2,
+      },
+      features: [],
+    },
+    {
+      plan: 'team',
+      limits: {
+        seats: 10,
+        activeClients: 500,
+        openJobs: 2000,
+        activeAgreements: 200,
+        storage: 5 * 1024 ** 3,
+      },
+      features: ['portal'],
+    },
+    {
+      plan: 'business',
+      limits: {
+        seats: 50,
+        activeClients: null,
+        openJobs: null,
+        activeAgreements: null,
+        storage: 50 * 1024 ** 3,
+      },
+      features: ['portal', 'integrations'],
+    },
   ],
   ...overrides,
 });
@@ -50,6 +88,12 @@ describe('settings texts', () => {
     expect(usageText('seats', 3, 3)).toBe('3 of 3 seats');
     expect(usageText('activeClients', 1, 25)).toBe('1 of 25 active clients');
     expect(usageText('openJobs', 12, null)).toBe('12 open jobs, no limit');
+    // Storage is in bytes and reads like the API's messages (binary units).
+    expect(usageText('storage', 4_404_019, 5 * 1024 ** 3)).toBe('4.2 MB of 5 GB');
+    expect(usageText('storage', 0, 100 * 1024 ** 2)).toBe('0 bytes of 100 MB');
+    expect(
+      blockingText({ limit: 'storage', allowed: 100 * 1024 ** 2, usage: 150 * 1024 ** 2 }, 'Free'),
+    ).toBe('Photo storage: 150 MB in use, Free allows 100 MB');
     expect(blockingText({ limit: 'seats', allowed: 3, usage: 4 }, 'Free')).toBe(
       'Seats: 4 in use, Free allows 3',
     );
@@ -95,6 +139,8 @@ describe('settings page', () => {
       '3 of 3 seats',
       '20 of 25 active clients',
       '12 of 50 open jobs',
+      '1 of 3 active agreements',
+      '50 MB of 100 MB',
     ]);
     expect(meters[0]!.firstElementChild!.className).toContain('bg-danger');
     expect(meters[0]!.firstElementChild!.className).toContain('w-full');
@@ -108,6 +154,30 @@ describe('settings page', () => {
     expect(text(main(element))).toContain('Unlimited open jobs');
   });
 
+  it('saves the working day in hours as minutes, which the board compares with', async () => {
+    const element = await open(admin, overview({ dailyCapacityMinutes: 450 }));
+
+    const hours = main(element).querySelector<HTMLInputElement>('#org-capacity')!;
+    expect(hours.value).toBe('7.5');
+    hours.value = '0.25';
+    hours.dispatchEvent(new Event('input'));
+    main(element).querySelector('form')!.dispatchEvent(new Event('submit'));
+    await settle(harness.fixture);
+    http.expectNone((r) => r.method === 'PATCH');
+    expect(text(main(element).querySelector('#org-capacity-error'))).toBe('Use at least an hour.');
+
+    hours.value = '6.5';
+    hours.dispatchEvent(new Event('input'));
+    main(element).querySelector('form')!.dispatchEvent(new Event('submit'));
+    await settle(harness.fixture);
+    const request = http.expectOne((r) => r.method === 'PATCH' && r.url === orgUrl);
+    expect(request.request.body).toEqual({
+      name: 'Brightline Cleaning Co.',
+      timeZone: 'Europe/Amsterdam',
+      dailyCapacityMinutes: 390,
+    });
+  });
+
   it('shows an Admin the general settings and usage, but no plan switch or danger zone', async () => {
     const element = await open(admin);
 
@@ -119,7 +189,16 @@ describe('settings page', () => {
   it('lists every limit that blocks a downgrade', async () => {
     const element = await open(
       olivia,
-      overview({ plan: 'team', limits: { seats: 10, activeClients: 500, openJobs: 2000 } }),
+      overview({
+        plan: 'team',
+        limits: {
+          seats: 10,
+          activeClients: 500,
+          openJobs: 2000,
+          activeAgreements: 200,
+          storage: 5 * 1024 ** 3,
+        },
+      }),
     );
 
     [...main(element).querySelectorAll('button')]
@@ -150,6 +229,52 @@ describe('settings page', () => {
       'Seats: 4 in use, Free allows 3',
       'Active clients: 26 in use, Free allows 25',
     ]);
+  });
+
+  it('names the features a downgrade turns off and switches only when the Owner confirms', async () => {
+    const element = await open(olivia, overview({ plan: 'team', features: ['portal'] }));
+    const navLinks = () =>
+      [...element.querySelectorAll('nav[aria-label="Main"] a')].map((a) => text(a));
+    expect(navLinks()).toContain('Requests');
+    const dialogButton = (label: string) =>
+      [...document.querySelectorAll('button')].find(
+        (b) => text(b) === label && b.closest('app-confirm-dialog'),
+      )!;
+
+    expect(text(main(element).querySelector('#plan'))).toContain('Client portal');
+    [...main(element).querySelectorAll('button')]
+      .find((b) => text(b) === 'Switch to Free')!
+      .click();
+    await settle(harness.fixture);
+    dialogButton('Switch to Free').click();
+    await settle(harness.fixture);
+    const first = http.expectOne(`${orgUrl}/plan`);
+    expect(first.request.body).toEqual({ plan: 'free', confirmFeatureLoss: false });
+    first.flush(
+      {
+        title: 'The Free plan does not include the client portal.',
+        code: 'plan-feature-loss',
+        plan: 'free',
+        features: ['portal'],
+      },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await settle(harness.fixture);
+
+    expect(text(document.querySelector('#confirm-title'))).toBe('Turn off Client portal?');
+    expect(text(document.querySelector('#confirm-message'))).toContain('everything is kept');
+    dialogButton('Switch to Free').click();
+    await settle(harness.fixture);
+    const confirmed = http.expectOne(`${orgUrl}/plan`);
+    expect(confirmed.request.body).toEqual({ plan: 'free', confirmFeatureLoss: true });
+    confirmed.flush(overview({ plan: 'free' }));
+    await settle(harness.fixture);
+
+    expect(text(main(element).querySelector('#plan [role="status"]'))).toBe(
+      'You are now on the Free plan; Client portal is off.',
+    );
+    // The shell learns the new plan too: the portal's inbox leaves the navigation without a reload.
+    expect(navLinks()).not.toContain('Requests');
   });
 
   it('deletes only after the exact name is typed, then returns to the picker', async () => {

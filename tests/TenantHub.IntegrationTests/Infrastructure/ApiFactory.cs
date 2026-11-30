@@ -11,6 +11,7 @@ using TenantHub.Api.Common;
 using TenantHub.Api.Common.Tenancy;
 using TenantHub.Application.Abstractions;
 using TenantHub.Domain.Memberships;
+using TenantHub.Infrastructure.Background;
 using TenantHub.Infrastructure.Data;
 
 namespace TenantHub.IntegrationTests.Infrastructure;
@@ -41,10 +42,32 @@ public class ApiFactory(
 
     public CapturedLogs Logs { get; } = new();
 
+    /// <summary>This factory's photo store (D043): a directory of its own under the system's temporary directory.</summary>
+    public string FilesRoot { get; } = Path.Combine(Path.GetTempPath(), "tenant-hub-tests", Guid.NewGuid().ToString("N"));
+
+    /// <summary>Delivers every outbox message that is due, as the background dispatcher would. Returns how many it claimed.</summary>
+    public async Task<int> DispatchOutboxAsync()
+    {
+        var dispatcher = Services.GetRequiredService<OutboxDispatcher>();
+        var total = 0;
+        while (await dispatcher.DispatchBatchAsync(TestContext.Current.CancellationToken) is var claimed and > 0)
+        {
+            total += claimed;
+        }
+
+        return total;
+    }
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Testing");
         builder.UseSetting($"ConnectionStrings:{DatabaseSetup.ConnectionStringName}", connectionString);
+        // The owner, as in production: used only when a test turns MigrateOnStartup on (D038).
+        if (!string.IsNullOrEmpty(connectionString) && connectionString != OfflineApiFactory.UnreachableDatabase)
+        {
+            builder.UseSetting($"ConnectionStrings:{DatabaseSetup.AdminConnectionStringName}", PostgresFixture.AdminConnectionStringFor(connectionString));
+        }
+
         builder.UseSetting("Database:MigrateOnStartup", "false");
         builder.UseSetting("Seed:Enabled", "false");
         builder.UseSetting("App:PublicUrl", "https://app.tenanthub.example/");
@@ -53,6 +76,11 @@ public class ApiFactory(
         builder.UseSetting("RateLimiting:InvitationPermitLimit", "1000");
         builder.UseSetting("RateLimiting:DemoAuthPermitLimit", "1000");
         builder.UseSetting("RateLimiting:DemoInvitationPermitLimit", "1000");
+        builder.UseSetting("RateLimiting:AccountEmailPermitLimit", "1000");
+        builder.UseSetting("RateLimiting:PortalSignInPermitLimit", "1000");
+        // The outbox dispatcher and the scheduler run only when a test drives them (DispatchOutboxAsync, Scheduler).
+        builder.UseSetting(BackgroundWork.EnabledSetting, "false");
+        builder.UseSetting("Files:Root", FilesRoot);
         foreach (var (key, value) in settings ?? new Dictionary<string, string?>())
         {
             builder.UseSetting(key, value);
@@ -61,9 +89,25 @@ public class ApiFactory(
         builder.ConfigureTestServices(testServices =>
         {
             testServices.AddSingleton<IEndpointMapper, TestEndpoints>();
+            // Webhooks never reach the network from a test: every name is unknown unless the test maps it (M21).
+            testServices.AddSingleton<TenantHub.Infrastructure.Integrations.IHostResolver>(new FakeResolver());
             services?.Invoke(testServices);
         });
         builder.ConfigureLogging(logging => logging.AddProvider(Logs));
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        await base.DisposeAsync();
+        try
+        {
+            Directory.Delete(FilesRoot, recursive: true);
+        }
+        catch (DirectoryNotFoundException)
+        {
+        }
+
+        GC.SuppressFinalize(this);
     }
 
     private sealed class TestEndpoints : IEndpointMapper

@@ -41,7 +41,8 @@ public sealed class InvitationAcceptance(
     IIdentityService identity,
     IDatabaseLocks locks,
     PlanLimitsCheck limits,
-    TimeProvider time)
+    TimeProvider time,
+    RowSecurity rowSecurity)
 {
     public async Task<InvitationPreview> PreviewAsync(string token, Guid? signedInUserId, CancellationToken cancellationToken)
     {
@@ -96,6 +97,7 @@ public sealed class InvitationAcceptance(
     /// <summary>
     /// A new account for the invited email, and its membership, in one transaction: the account is not created if
     /// the invitation cannot be accepted, and the invitation is not used if the account cannot be created.
+    /// The link went to that address (or the inviter passed it on and vouches for it), so the email counts as verified.
     /// </summary>
     public async Task<AcceptInvitationResult> SignUpAsync(InvitationSignUpCommand command, CancellationToken cancellationToken)
     {
@@ -103,7 +105,7 @@ public sealed class InvitationAcceptance(
         var invitation = await FindLockedAsync(command.Token, cancellationToken);
         invitation.EnsureAcceptable(time.GetUtcNow());
 
-        var user = await identity.CreateUserAsync(invitation.Email, command.DisplayName, command.Password, cancellationToken);
+        var user = await identity.CreateUserAsync(invitation.Email, command.DisplayName, command.Password, emailVerified: true, cancellationToken);
         if (user.UserId is not { } userId)
         {
             throw new RequestValidationException(user.Errors);
@@ -154,6 +156,8 @@ public sealed class InvitationAcceptance(
             throw InvitationErrors.NotFound();
         }
 
+        // Holding the link is what lets the database show this one invitation before the invitee is a member (D038).
+        rowSecurity.PresentInvitationToken(hash);
         var invitations = db.Invitations.AcrossTenants();
         var invitation = await (tracked ? invitations : invitations.AsNoTracking())
             .SingleOrDefaultAsync(i => i.TokenHash == hash, cancellationToken);
@@ -162,7 +166,11 @@ public sealed class InvitationAcceptance(
             : throw InvitationErrors.NotFound();
     }
 
-    private Task<bool> IsActiveMemberAsync(Guid organizationId, Guid userId, CancellationToken cancellationToken) =>
-        db.Memberships.AcrossTenants()
+    /// <summary>The signed-in user's own membership, which the database lets the scope read (D038).</summary>
+    private Task<bool> IsActiveMemberAsync(Guid organizationId, Guid userId, CancellationToken cancellationToken)
+    {
+        rowSecurity.ReadAsUser(userId);
+        return db.Memberships.AcrossTenants()
             .AnyAsync(m => m.OrganizationId == organizationId && m.UserId == userId && m.RemovedAt == null, cancellationToken);
+    }
 }

@@ -9,6 +9,7 @@ import {
   input,
   signal,
 } from '@angular/core';
+import { exportHref } from '../settings/integrations.api';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { SessionStore } from '../../core/session/session.store';
 import { createPagedListStore } from '../../shared/list/paged-list.store';
@@ -73,11 +74,39 @@ const pageSize = 25;
           >
             My jobs
           </button>
+          <a
+            class="th-button-secondary"
+            [href]="exportHref()"
+            download
+            aria-describedby="jobs-export-hint"
+            >Export CSV</a
+          >
+          <span id="jobs-export-hint" class="sr-only"
+            >Every job matching the filters, as a spreadsheet file</span
+          >
           @if (canCreate()) {
             <a routerLink="new" class="th-button">New job</a>
           }
         </div>
       </div>
+
+      @if (query().agreementId) {
+        <p class="flex flex-wrap items-center gap-2 text-sm">
+          Showing the visits of one agreement.
+          <a
+            [routerLink]="['/o', slug(), 'agreements', query().agreementId]"
+            class="font-medium text-accent hover:underline"
+            >Open the agreement</a
+          >
+          <button
+            type="button"
+            class="font-medium text-accent hover:underline"
+            (click)="change({ agreementId: '', page: 1 })"
+          >
+            Show all jobs
+          </button>
+        </p>
+      }
 
       <div class="flex flex-wrap items-end gap-3" role="search">
         <div class="min-w-0 flex-1 basis-56">
@@ -405,6 +434,7 @@ export class JobsListPage {
   readonly priority = input<string>();
   readonly assignee = input<string>();
   readonly clientId = input<string>();
+  readonly agreementId = input<string>();
   readonly overdue = input<string>();
   readonly dueFrom = input<string>();
   readonly dueTo = input<string>();
@@ -426,6 +456,13 @@ export class JobsListPage {
   private readonly clientsApi = inject(ClientsApi);
 
   private readonly membership = computed(() => this.session.membershipBySlug(this.slug()));
+  /** The list's filters and sort, every page (US-112). */
+  protected readonly exportHref = computed(() => {
+    const params = { ...jobApiParams(this.query(), pageSize) };
+    delete params['page'];
+    delete params['pageSize'];
+    return exportHref(`${jobsUrl(this.membership()?.organizationId ?? '')}/export`, params);
+  });
   protected readonly canCreate = computed(() => this.session.can(this.slug(), 'jobs.create'));
 
   protected readonly query = computed(() =>
@@ -435,6 +472,7 @@ export class JobsListPage {
       priority: this.priority(),
       assignee: this.assignee(),
       clientId: this.clientId(),
+      agreementId: this.agreementId(),
       overdue: this.overdue(),
       dueFrom: this.dueFrom(),
       dueTo: this.dueTo(),
@@ -514,6 +552,7 @@ export class JobsListPage {
       priorities: [],
       assignee: '',
       clientId: '',
+      agreementId: '',
       overdue: false,
       dueFrom: '',
       dueTo: '',

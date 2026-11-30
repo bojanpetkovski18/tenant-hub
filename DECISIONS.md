@@ -153,6 +153,19 @@ Numbered, never renumbered. Superseded decisions stay with a note. "Pending" mea
 - **Images:** `postgres:18.6-alpine`, `axllent/mailpit:v1.31.4` (2026-10-03; v1.31.5 and v1.31.6 are too new).
 - **npm install scripts:** npm 11 runs only allow-listed scripts. Allowed: `lmdb` and `msgpackr-extract` (native build cache), as in Fitness Merchant. `esbuild` and `@parcel/watcher` are not allowed; they work from their prebuilt platform packages (build, tests and dev server verified).
 - **Verified:** `npm audit`: 0 vulnerabilities after the changes (4 before: 3 high, 1 moderate); `dotnet list package --vulnerable --include-transitive`: none in any project.
+- **`minimatch` override (2026-11-16, `#0013a`):**
+  - **The advisory:** GHSA-g3hv-75wg-m249 (published 2026-10-30, medium) is a denial of service in `minimatch` below 11.0.1. Every copy in the web app (seven, all 10.2.6) comes from the lint tool chain (`eslint`, `@eslint/config-array`, `typescript-eslint`), so the shipped app was not affected; the dependency-audit gate failed all the same, as intended.
+  - **Why an override:** the upstream fixes, `eslint` 10.15.0 (2026-11-13) and `typescript-eslint` 8.73.0 (2026-11-16), are too new for the rule. `minimatch` 11.0.1, the first patched version, dates from 2026-10-27, so an `overrides` entry sets `minimatch` 11.0.3 (2026-10-28) without the security exception.
+  - **Its new dependency:** 11.x depends on `@isaacs/nonrecursive-glob-match`, whose latest release, 1.1.0 (2026-11-05), was too new, so a second override pins 1.0.3 (2026-10-28), which `^1.0.3` allows.
+  - **Compatibility:** 11.0 removed `makeRe()`, `Minimatch#regexp`, `matchOne()` and the `AST` class; the lint packages use only `new Minimatch(...)`, `match()`, `pattern` and `minimatch()`. 11.0 also changed partial matching with `**`, which eslint uses to decide which folders to walk, so the list of linted files was compared before and after: the same 163 files, 0 problems, and a planted `any` is still reported.
+  - **Remove both overrides** once `eslint` and `typescript-eslint` are upgraded to versions that depend on a fixed `minimatch`.
+- **.NET 10.0.15 (2026-11-16, `#0013b`, under the exception above):**
+  - **Found** while re-checking versions at the start of M14, as the playbook asks (a package audit does not cover the runtime). The app ran on 10.0.13, two security releases behind:
+    - 10.0.14 (2026-10-25, out of band) fixes a Brotli decoder out-of-bounds write (CVE-2026-111497) and re-releases two October fixes that 10.0.13 did not complete (CVE-2026-70197, CVE-2026-102870) ([release notes](https://github.com/dotnet/core/blob/main/release-notes/10.0/10.0.14/10.0.14.md), [Microsoft support](https://support.microsoft.com/help/5133966));
+    - 10.0.15 (2026-11-10) fixes 17 CVEs, among them ASP.NET Core elevation of privilege, denial of service, information disclosure and a security feature bypass ([release notes](https://github.com/dotnet/core/blob/main/release-notes/10.0/10.0.15/10.0.15.md), [Microsoft support](https://support.microsoft.com/help/5135241)).
+  - **Changed:** SDK 10.0.404 (`global.json`, the image's build stage), runtime image `aspnet:10.0.15-noble-chiseled-extra`, every Microsoft 10.0.x package and `dotnet-ef` 10.0.15. 10.0.15 is 6 days old, so this uses the security exception. The only transitive change is `Microsoft.OpenApi` 2.12.2 → 2.13.0 (2026-10-19, meets the rule), from `Microsoft.AspNetCore.OpenApi` 10.0.15. `Npgsql.EntityFrameworkCore.PostgreSQL` 10.0.3 is still its latest release.
+  - **Owner's machine:** the owner chose to install SDK 10.0.404 with winget (installer hash verified by winget); the older SDKs stay side by side.
+  - **Verified:** the test host loads `Microsoft.NETCore.App` and `Microsoft.AspNetCore.App` 10.0.15 (host trace); 750/750 tests; NuGet reports no vulnerable package; the production image reports runtime 10.0.15 and passes the end-to-end journey.
 
 ## D020: The merge gate: one required check over every CI job
 - **Date:** 2026-10-21
@@ -169,6 +182,7 @@ Numbered, never renumbered. Superseded decisions stay with a note. "Pending" mea
 - **Also:** NuGet lock files (`RestorePackagesWithLockFile`) so CI restores exactly the reviewed dependency graph (`--locked-mode` fails on drift, shown with NU1004); a PR template with the sections every PR description uses.
 - **Why one aggregate check:** required checks are configured by name in the repository settings. With a single aggregate, adding a gate (E2E in M11) changes only the workflow, and a renamed job cannot silently stop being required.
 - **Trade-offs:** The dependency audit can block a merge because of a newly published advisory, without any code change. This is intended; such a finding is fixed or explained in this file. Branch protection itself is a repository setting the owner applies once; the agent cannot set it.
+- **Exceptions (2026-11-18, owner's choice):** an advisory with no fixed version can be listed in `tools/audit-exceptions.json` with its package, a reason and an expiry date. `tools/npm-audit.mjs` runs `npm audit --json` and fails on every moderate-or-higher advisory that is not listed, or whose date has passed, and reports listed advisories that no longer appear. Both npm audit steps use it. Chosen over auditing only production dependencies, which would hide every future build-tool advisory. First entry: GHSA-fc5q-39xc-vjpf (`picomatch` ReDoS, high, all versions up to the latest 4.0.7, no fix published), reached only through build tooling; until 2026-12-18 (K5). GitHub withdrew that advisory on 2026-11-18; the entry was removed in M22 (owner's choice, 2026-11-25), so the list is empty and the mechanism stays for the next one.
 
 ## D021: A public session endpoint instead of `GET /api/me` (M02)
 - **Date:** 2026-10-21
@@ -454,3 +468,425 @@ Numbered, never renumbered. Superseded decisions stay with a note. "Pending" mea
 - **Date:** 2026-10-25
 - **Decision (owner):** the repository is released under the MIT licence, copyright Bojan Petkovski.
 - **Why:** a portfolio project is meant to be read, run and reused; MIT is the familiar permissive choice. The data in it is fictional, so the licence covers code and documentation only.
+
+## D037: v2 scope: bring the business's clients and repeating work into the product (M13)
+- **Date:** 2026-11-16
+- **Status:** approved by the owner on 2026-11-16 (PR #15 merged).
+- **Decision:** v2 adds recurring service agreements, a dispatch board, a client portal (quotes, work requests, sign-off), completion proof (checklists, photos), notifications, API keys with signed webhooks, exports and plan entitlements, with PostgreSQL row-level security and a transactional outbox underneath (`docs/SPEC-V2.md`). Ten milestones, M14–M23, in five phases.
+- **Why:**
+  - Each feature removes a daily chore of the businesses in SPEC 1: typing repeat visits, planning the week from a list, answering client calls, proving work was done, copying data to other tools.
+  - Each one also demonstrates a part of SaaS engineering that clients ask freelancers for and that most portfolio starters skip: a second identity boundary inside the tenant, isolation enforced by the database, background work that is transactional and safe on several instances, time-zone-correct generation, safe uploads, outbound webhooks without SSRF, and plan entitlements.
+  - The portal is the headline: v1 shows that organizations are isolated; v2 shows a second boundary (organization → client) for people who are not staff, proven the same way.
+- **Alternatives considered from the v1 "later" list (SPEC 4.2):**
+  - **Real billing with Stripe:** valuable, but it needs the owner's Stripe account and inbound webhooks, and payment flows are already the subject of Fitness Merchant. Plan entitlements give the same "what you get depends on the plan" mechanic without a payment provider. Still later.
+  - **Custom roles:** the permission design (D008) makes them a data change, but a small business rarely notices them. Still later.
+  - **Kanban board:** generic; the dispatch board answers the same need (see the work, move it) in the shape this domain uses.
+  - **SSO, platform-admin console:** enterprise and operator features with little value in a demo of small businesses.
+  - **Comments on jobs:** replaced by more specific features (quote comments, problem reports, work requests).
+- **Trade-offs:** about 86 hours across ten pull requests, similar to v1. The cut list in `PROGRESS.md` says what goes first if time runs short; row-level security, the portal and its isolation matrix, the outbox, and the upload and webhook safety rules are not on it.
+
+## D038: Row-level security with a separate runtime role (decided at M14, below)
+- **Date:** 2026-11-16
+- **Decision (as proposed; see "Decided at M14" for what changed):** every tenant-owned table gets `ENABLE` and `FORCE ROW LEVEL SECURITY` and a policy on `organization_id = current_setting('app.organization_id')::uuid`, set per transaction with `set_config(..., true)`. The application runs as `tenant_hub_app`, which owns nothing and is not a superuser; migrations run as the owner. Supersedes the "deferred" part of D007.
+- **Why:**
+  - It is the layer that also catches raw SQL and any query that forgets the filter, which D007 left to code review.
+  - In v1 the application connects as the PostgreSQL image's `POSTGRES_USER`, which is a superuser. Superusers bypass row-level security, so policies alone would change nothing; the role split is the real work.
+  - A transaction-local setting cannot leak to the next request on a pooled connection, which was the risk that made D007 defer it.
+- **To decide at M14:**
+  - how the allow-listed bypasses get through: a second `BYPASSRLS` role used only by the allow-listed code, or `SECURITY DEFINER` functions for exactly those queries;
+  - how reads outside an explicit transaction get the setting (an interceptor that opens one, or a connection-level setting reset on return to the pool, proven by a test);
+  - query plans with the policy, by `EXPLAIN` on the jobs list and the audit timeline;
+  - how Testcontainers, Compose and `.env.example` create the second role.
+- **Alternatives:** schema or database per tenant (rejected in D005); policies with the app still connecting as owner (bypassed, so pointless); a view per tenant (impractical with EF Core).
+- **Decided at M14 (2026-11-17):**
+  - **Users and configuration.** `ConnectionStrings:Database` is now the API's own user, `ConnectionStrings:DatabaseAdmin` the owner. With `MigrateOnStartup`, the API migrates as the owner, then creates or repairs its own user from the runtime connection string: no superuser, no `BYPASSRLS`, no `CREATEROLE`/`CREATEDB`/replication; data rights on every table except the migration history; `EXECUTE` on the definer functions. The password is passed as a query parameter into transaction-local settings, never in SQL text. It is set only when signing in with it fails, so a normal start writes nothing to the role catalog. Startup refuses an API user that is a superuser, has `BYPASSRLS` or owns a table. If the database cannot be reached it logs a warning and starts, as before (readiness reports the database).
+  - **No `FORCE ROW LEVEL SECURITY`** (changed from the proposal). `FORCE` binds the table owner, which is the migration role (data fixes in migrations would see nothing) and the owner of the definer function (which would then see nothing either). The API's user never owns a table (startup check), so `FORCE` would protect nothing more.
+  - **Settings are session-level, set before commands, not per transaction** (changed from the proposal). EF Core reads outside transactions, and a scope enters its tenant part-way through (after resolution; after creating an organization). `RowSecurityInterceptor` sets `app.organization_id`, `app.user_id` and `app.invitation_token_hash` before any EF Core command whose scope differs from what the connection last received. Open, close and rollback make it set them again. Npgsql also resets session state when a connection returns to its pool: verified, the same backend showed `''` after the release. So there are two independent guards against a leak, and a test runs four scopes on one physical connection. Unset values are `''`, which the policies turn into null, matching no row.
+  - **Bypasses, as rules instead of switches.** No second role. The read-only bypasses become permissive `SELECT` policies that say what is allowed. `own_memberships`: a user's own memberships, for the session, tenant resolution, the five-owned count and "already a member". `presented_invitation`: the invitation whose token hash the request holds. The allow-listed files declare them (`RowSecurity.ReadAsUser`, `PresentInvitationToken`), and the architecture test keeps those calls to the allow-listed files. The demo reset (K2) needed a real cross-tenant question. It asks the `SECURITY DEFINER` function `user_has_tenant_references(uuid)`, owned by the owner, with `EXECUTE` revoked from `PUBLIC`, which returns one boolean; DemoReset left the `AcrossTenants()` list. A test pins the list of definer functions.
+  - **One connection per tenant request.** With a pooled connection per query, every query paid a pool reset and a separate `set_config` round trip. Jobs-list p50 rose from 12.5–13.0 ms to 19.0 ms in the first measurement. `TenantResolutionFilter` now opens the connection before resolving, and EF Core keeps it until the request ends. Measured results are in `PROGRESS.md`. The trade-off: a request holds its connection while it runs, including during an invitation's SMTP send.
+  - **Query plans** (`EXPLAIN ANALYZE`, 10,000 jobs, as the owner and as the API's user). The jobs page, an open-jobs count and the audit timeline keep their index scans, and the policy becomes a one-time filter, because the query already filters on `organization_id`. Execution is 0.12–0.40 ms either way. A query with no filter uses the policy expression as its index condition.
+  - **Tests.**
+    - `RowSecurityTests` (10, in the isolation suite) and `DatabaseRoleTests` (4).
+    - Tests that arrange or inspect with raw SQL now connect as the owner, so the database guarantees (append-only trigger, composite keys) are shown to hold even for it.
+  - **Mutation checks** (recorded in `PROGRESS.md`):
+    - no jobs policy: the coverage test names `jobs`;
+    - no query filter on `Job`: the matrices still pass (272/272);
+    - no filter and no policy: the matrix fails on 5 job endpoints;
+    - no settings: 415 of 485 integration tests fail. All 134 matrix failures are 500s from PostgreSQL refusing writes (`42501`, new row violates row-level security) while the fixture signs up its users: the layer fails closed;
+    - the definer function answering "no": the demo-reset regression test fails (an old visitor who is only a member of a surviving organization would be deleted).
+
+## D039: A transactional outbox and database-held schedules (decided at M15, below)
+- **Date:** 2026-11-16
+- **Decision (as proposed):** side effects (email, notifications, webhooks, file clean-up) are written to `outbox_messages` in the same `SaveChanges` as the change, and a hosted worker delivers them, claiming rows with `FOR UPDATE SKIP LOCKED`. Recurring work lives in `scheduled_tasks` with a due time and a lease. Invitation emails keep their synchronous v1 contract (D011).
+- **Why:** a change and its side effects cannot disagree (no email for a rolled-back change, no lost email for a committed one), several instances can run without double delivery, and a host that sleeps catches up. The demo reset (D032) already keeps its schedule in the data; this generalizes it.
+- **Alternatives:** sending after commit inside the request (v1; lost on a crash, slows the request); a message broker (another service to run for a one-container product); Hangfire or Quartz (a dependency with its own tables for what two small tables and one worker do).
+- **Decided at M15 (2026-11-17):**
+  - **Writing.**
+    - `IOutbox.Add` puts a tracked row in the request's `AppDbContext`, so whichever `SaveChanges` writes the change and its audit entries writes the message too, in the same transaction.
+    - That already gives what the brief asked of "extending the audit step", so no separate step was added. The step will matter when domain events become messages (M20).
+    - A message type says whether it belongs to an organization (taken from the tenant context, never from the caller) or to a person (account emails have no organization).
+  - **Secrets.**
+    - A type that carries a secret is encrypted with Data Protection under the purpose `TenantHub.Outbox` plus the type name, so one type's payload cannot be read as another's.
+    - The keys are in PostgreSQL (K1), so every instance can decrypt. The row holds the ciphertext as a JSON string.
+    - A delivered secret message is deleted at once. A dead one keeps its row for the record, but its payload is replaced by `null`.
+  - **Dispatching.**
+    - A short transaction claims up to 20 due rows (`FOR UPDATE SKIP LOCKED`, oldest `available_at` first). It pushes each one's `available_at` 5 minutes ahead, which is the claim's lease, and counts the attempt.
+    - Delivery runs outside any transaction, in a scope of its own, with a 1-minute timeout (shorter than the lease).
+    - The outcome is written only if `attempts` still has the value this claim set. The attempt count is the fencing token: a dispatcher that outlived its lease cannot overwrite the next claim.
+    - A dispatcher that dies leaves its messages to come back when the lease ends.
+  - **Retries.**
+    - After failed attempts 1 to 5, the message waits 1 min, 5 min, 15 min, 1 h and 4 h. The sixth failure makes it dead (about 5.4 hours after the first try) and logs a warning.
+    - An unknown type, an unreadable payload and email switched off are permanent failures: dead at once.
+    - The row keeps the error's class (an exception type, or a delivery code such as `email-not-accepted`), never its message, which can quote an address.
+  - **Idempotency.**
+    - Handlers must tolerate a repeat after a crash between delivery and recording.
+    - SMTP cannot be made exactly-once, so the email handler gives every email the message id as its `Message-ID`, and mail systems see a repeat as the same message.
+  - **Waking.** An in-process signal wakes the dispatcher when a transaction that wrote messages commits (a transaction interceptor; without a transaction, after the save), so an email leaves within moments. Otherwise the dispatcher polls every 30 seconds.
+  - **Scheduler.**
+    - SPEC-V2 8 asked for the primary key `(name, organization_id)`, but a primary key cannot hold the null of an application-wide task. The table has a surrogate `id` and a unique index on `(name, organization_id)` with `NULLS NOT DISTINCT`.
+    - A short transaction claims a due task with `SKIP LOCKED` and gives it a 10-minute lease. The task runs outside that transaction and is completed only while the lease is still its own. The lease time is the fencing token; it is truncated to microseconds so it survives the round trip to PostgreSQL.
+    - The next due time is counted from the run, so a host that slept through ten intervals runs the task once on waking.
+    - A failed run is retried in 5 minutes, with its error class recorded.
+    - Rows of tasks this build does not know are left alone.
+    - Application-wide tasks get their row at start (`ON CONFLICT DO NOTHING`, so two instances make one row).
+  - **Index (2026-11-18, review after M16):** with a row per organization that has agreements, the claim (`ORDER BY due_at LIMIT 1 FOR UPDATE SKIP LOCKED`) scanned the whole table; `ix_scheduled_tasks_due` makes it an index scan (PROGRESS, Measured results).
+  - **Retention** is the first task: every hour, it deletes delivered messages after 7 days and dead ones after 30.
+  - **The demo reset moved onto the scheduler,** as the brief allowed if the change was small.
+    - `DemoResetService` is gone. `DemoResetTask` (demo mode only) asks `DemoReset` whether a reset is due, and returns when the next one is.
+    - The schedule still lives in the seeded organizations' creation time (D032).
+    - The lease now keeps two instances from resetting at once, which D032 could not.
+  - **Hosting.**
+    - The dispatcher and the scheduler are plain classes in Infrastructure; two hosted services in the Api project drive them (Infrastructure has no hosting dependency, D032).
+    - `BackgroundWork:Enabled=false` turns both off. The integration tests do that and drive them one step at a time.
+  - **Tokens: Identity's token flow, not a table of hashed tokens.**
+    - `UserManager` makes and checks reset and verification tokens. The security stamp inside them makes a reset token single use and voids older ones.
+    - Identity's `DataProtectorTokenProvider` reads the system clock, so expiry could not be tested. `AccountTokenProvider` does the same with the injected `TimeProvider`, and carries the user id, so a link holds one opaque token.
+    - Reset tokens live 30 minutes, verification tokens 7 days.
+    - A table would also have been a new table that is not tenant-owned, which needs the owner's approval.
+    - Consequence: changing the password also voids open verification links. The banner sends a new one.
+  - **Password reset.**
+    - The request always answers `202` with no body, and does the same cheap work for any address: no password hashing, no SMTP. A test compares the median times of known and unknown addresses.
+    - It is limited per client address (`RateLimiting:AccountEmailPermitLimit`, 5 per 10 minutes) and per account (one email per 2 minutes). The time of the last email is kept in Identity's `user_tokens`, so there is no new table.
+    - With email off, nothing is written.
+    - A successful reset rotates the security stamp, so every session ends (this browser's too). It also ends a lockout: proving the mailbox is as good as the old password.
+  - **Email verification is required only while email is on.**
+    - Without email no link could be sent, and nothing the account does sends mail (invitations hand the link to the inviter). So the demo and deployments without SMTP ask nothing.
+    - These accounts count as verified: accounts from before M15 (the migration), demo accounts (the seed), and accounts made from an invitation link (the link went to that address, or the inviter vouched for it).
+    - The session's `emailVerified` means "verified, or not asked".
+    - Inviting, and sending an invitation again, refuse with `403 email-not-verified`.
+    - `POST /api/auth/verify-email` is public (the link may be opened in any browser) and idempotent.
+    - It is rate-limited like the other token links (the invitation policy), not like sign-in: it checks no password and sends nothing.
+  - **Links** carry the token in the fragment (`/reset-password#…`, `/verify-email#…`), as invitations do (D028). The token never reaches the server's or a proxy's logs, or a mail scanner that prefetches links.
+  - **Allow-lists.**
+    - `outbox_messages` and `scheduled_tasks` were added to the model's not-tenant-owned list, as SPEC-V2 8 approved.
+    - The dispatcher and the scheduler needed no tenant bypass: both tables are not tenant-owned, and no M15 handler touches tenant data. So none was added. M16 and M20 will add theirs when their handlers enter a tenant.
+  - **A pre-existing test-order bug** was fixed on the way.
+    - The archive and restore matrix cases changed the shared standing client. A refused restore left it archived, so "create a job" for it failed with 400 whenever xUnit's order ran it later.
+    - It failed on `dev` locally on 2026-11-17. Both cases now use a fresh client.
+
+## D040: Client contacts are a separate identity with email-link sign-in (decided at M18, below)
+- **Date:** 2026-11-16
+- **Decision (proposed):** client contacts are rows in `client_contacts`, not ASP.NET Core Identity users. They sign in with a one-time link (hashed token, 15 minutes, single use) and get their own cookie scheme. Portal endpoints are a fourth endpoint class with their own isolation matrix, and row-level security also checks `client_id` in portal sessions.
+- **Why:** a contact belongs to exactly one client of one organization. Making contacts users would mix them into the membership model, where one mistake could give a client staff access. A cleaning company's clients will not keep a password for it. A separate scheme means a staff cookie never authenticates a portal request, and the reverse.
+- **Alternatives:** Identity users with a "contact" role (shared tables and code paths with staff); public tokenized links per visit (no session, no list of visits, links forwarded around); passwords (friction, and a second password-reset flow).
+- **Trade-offs:** sign-in depends on email, so the demo needs Mailpit or a demo shortcut like the v1 demo buttons (decided at M18).
+- **Decided at M18 (2026-11-18):**
+  - **Contacts** (`client_contacts`, tenant-owned and client-owned): at most 5 active per client, email unique among them (a filtered unique index as backstop), no seats. Removing is final: the row stays for the audit and the requests, and giving access again is a new contact, so an old session cannot come back to life. Adding one needs a verified staff email (SPEC-V2 4.1) and sends an invitation through the outbox that carries no secret, only the portal's address.
+  - **Sign-in.**
+    - The link is `/portal/{slug}/sign-in#token`: 32 random bytes, SHA-256 stored, 15 minutes, spent by one conditional `UPDATE … WHERE used_at IS NULL`, so two requests with one link sign in once.
+    - Asking always answers 202 with no body. Unknown portals, plans without the portal, unknown or removed contacts, archived clients and the cooldown all end silently.
+    - Rate limits: 5 link requests per address per 10 minutes, and one link a minute per contact (the per-email limit).
+    - The sign-in email is a secret outbox message, encrypted at rest and deleted once sent (D039).
+  - **No tenant bypass was needed.** Changed from SPEC-V2 8, which had approved one for portal sign-in. Before a session exists, the request names its organization by slug, as a staff route names it by id, and the handler enters that one organization with no user and no permissions. The tenant filter and row-level security then apply exactly as for any request: it reads one contact by email, or one link by its hash. So `POST /api/portal/sign-in/confirm` takes `{ orgSlug, token }` instead of `{ token }`; the SPA has the slug from its URL. No `AcrossTenants()` call or widened policy was added.
+  - **Session.**
+    - A cookie scheme of its own: `th_portal`, path `/api/portal`, `HttpOnly`, `SameSite=Strict`, `Secure` outside local http, 7 days, not sliding.
+    - A middleware gives every `/api/portal` request the portal identity or none, before authorization and antiforgery run. So a staff cookie cannot authorize a portal endpoint, a portal cookie never reaches a staff one, and portal antiforgery tokens are bound to the contact.
+    - The portal's `XSRF-TOKEN` cookie has path `/portal`. The portal pages read it before the staff one; the staff pages never see it.
+  - **Portal-scoped endpoints** are a fourth class (`MapPortalGroup`).
+    - The portal policy, then `PortalResolutionFilter`. On every request it checks that the plan has the portal, the client is active and the contact is not removed. Otherwise it clears the cookie and answers `401 portal-session-ended`.
+    - The scope enters as the contact (`TenantContext.EnterAsContact`): no user, no staff permissions.
+    - Handlers take the client from `PortalContext` and name it in every query.
+  - **The client boundary in the database:** `app.client_id` is set in portal sessions, and a RESTRICTIVE `client_isolation` policy on clients (by id), jobs, agreements, contacts and work requests narrows every other policy. Staff sessions leave it unset and are unaffected. The save guard refuses writes for another client, and the audit names the contact (`actor_kind = contact`).
+  - **Mutation checks (2026-11-18):**
+    - The handlers' client filters removed, policies kept: the portal matrix still passes, 22/22.
+    - The policies removed as well: 6/22 fail.
+    - `PortalResolutionFilter` removed: 23/49 portal tests fail.
+  - **Visits** are the client's jobs: upcoming means still open; past means completed or cancelled in the last 12 months. Contacts see the assignee's display name only.
+  - **Demo.** The seed gives three Brightline clients with an upcoming quoted job a contact (the client's own contact person), dated before the organization. In demo mode, which sends no email, `POST /api/portal/demo/sign-in` (404 otherwise) signs in such a contact without a link. Only contacts older than the organization qualify, so a contact a demo visitor adds is never offered or accepted.
+  - **Endpoint shape changes** (SPEC-V2 7 updated): `DELETE /contacts/{id}` instead of `/clients/{id}/contacts/{contactId}` (a contact belongs to one client; one id keeps the matrix uniform), and `GET /requests/open-count` for the sidebar.
+
+## D041: Visits are jobs generated from agreements on a rolling horizon (decided at M16, below)
+- **Date:** 2026-11-16
+- **Decision (as proposed):** an agreement's occurrences become ordinary jobs, 60 days ahead, generated by the scheduler and idempotent on `(agreement_id, occurrence_on)`. Recurrence is a small value object in the domain (weekly, monthly by day, monthly by nth weekday) over dates in the organization's time zone, not RFC 5545.
+- **Why:** visits then get the v1 workflow, list, board, audit and limits for free. A materialized horizon keeps every read a plain query (no expansion in lists or on the board) and makes "edit this visit" ordinary. Dates rather than instants avoid daylight-saving problems; "today" already uses the organization's zone (SPEC 5.4, D030, D032).
+- **Alternatives:** expanding occurrences at read time (every list, count and limit would need it); generating everything up front (unbounded rows, and an edit rewrites the whole future); an RFC 5545 library (much more than the three patterns these businesses use, and a dependency to vet).
+- **Trade-offs:** generated visits count toward the open-jobs limit, so a Free organization with a weekly agreement uses some of its 50 open jobs; the agreement page says when generation stops at the limit.
+- **Decided at M16 (2026-11-18):**
+  - **Recurrence.**
+    - `Recurrence` holds only the fields of its kind and compares by value, the weekdays included.
+    - `Occurrences(anchor, from, to)` is pure. Intervals count from the start: weeks from the Monday of the start's week, months from the start's month. So asking from a later date keeps the cycle.
+    - Days 29–31 are refused; "the last day" covers month ends.
+    - `Schedule` adds the start and an end date or a number of visits. The number counts from the start, so visits before "from" use it up.
+    - The rule is stored as `jsonb` and validated again on the way in.
+  - **Generation rules are pure domain functions** (`VisitGeneration`).
+    - What is missing is the occurrences from today (never the past, so resuming never back-fills) to today + 60 that have no visit yet. A skipped or cancelled visit still exists, so its date is not generated again.
+    - Across the agreements of a run, the nearest dates come first. When the open-jobs room runs out, the far end waits, and those agreements are marked held.
+    - The application loads, under the organization lock, the agreements and their existing dates, asks, and writes.
+  - **Where it runs.**
+    - In the command that creates, edits or resumes an agreement, in the same transaction under the organization lock, so the visits are there when the page opens.
+    - Daily per organization on the scheduler (D039): a per-organization `scheduled_tasks` row, written with the first agreement in the same transaction. It is due five minutes after the organization's next local midnight, so after downtime one run catches up, since today's horizon covers every missed day.
+    - The run enters the organization as the system (`TenantContext.EnterAsSystem`): no user and no permissions, the tenant guard and row-level security as for a request. No tenant bypass was needed.
+    - The unique index `(organization_id, agreement_id, occurrence_on)` (filtered on agreement visits) is the backstop under the lock.
+  - **A visit** is a job with `agreement_id`, `occurrence_on`, `changed_by_hand` and the template's fields, scheduled and due on its date. Its creator is the agreement's creator; its audit entries name "System (agreement <title>)".
+  - **Edits.**
+    - A following visit is the agreement's, today or later, New or Scheduled, and not changed by hand.
+    - On an edit, following visits on a date the schedule still has take the template's fields, with the status following the assignee as at generation. Those on a dropped date are deleted, recorded as the system: nobody touched them, and deleting keeps a dropped date from blocking a later schedule. New dates are generated in the same transaction.
+    - Any edit of a visit through the job API sets `changed_by_hand`. The agreement page lists those visits.
+  - **Status.**
+    - Pause stops generation and keeps the visits.
+    - Resume checks that the client is active and that the plan has room for another active agreement.
+    - End cancels the visits from today on that are New or Scheduled ("Agreement ended"), whether or not they were changed by hand, and keeps the rest. An ended agreement cannot change.
+    - Archiving a client pauses its active agreements (reason "client archived"), recorded as the archiving user's change.
+    - Deleting a client, which needs it to have no jobs, deletes its agreements, which then have no visits either.
+    - Removing a member clears them from agreement templates, as v1 unassigns their open jobs.
+  - **Limits.**
+    - Active agreements: Free 3, Team 200, Business unlimited. They count in `PlanUsage` and therefore in downgrade checks and the plan meters.
+    - When the open-jobs limit stops generation, the agreement stays active with `paused_reason = PlanLimit`. A system audit entry is written when the hold starts and when it ends, not on every daily run. The daily run carries on when room appears.
+  - **Audit (SPEC-V2 5.9).**
+    - `actor_kind` (`User`, `Contact`, `ApiKey`, `System`) and `actor_ref` are added; existing rows default to `User` (a column default, not an UPDATE of the append-only table).
+    - An auditable event may name its own actor (`AuditActor`). That is how a generated visit inside a user's command is still recorded as the system.
+    - A scope without a user is recorded as the system.
+    - The actor name is capped at 80 characters, so long titles are shortened in "System (agreement …)".
+  - **Jobs gain `estimated_minutes`** (1–1440) in the API and the job form. A PUT replaces every field, so leaving it out would have wiped a visit's estimate.
+  - **The preview** (`POST /agreements/preview`) needs only `agreements.read`: it saves nothing, so it is not audited (a reviewed exception in the audit rule test).
+  - **Seed.**
+    - Brightline's three agreements started weeks ago: created that morning, the daily runs of each past visit day replayed, and each past visit done by its assignee.
+    - Harbor & Pine's agreement is created last, today. It fills the room left under the Free plan's 50 open jobs and shows the plan-limit hold, the "near its limits" story of SPEC 8.3. Created earlier in the replay, the planned jobs created after it pushed the organization to 51.
+  - **Measured:** see PROGRESS, Measured results. The first generation for 200 agreements takes 1.8–3.5 s while holding the organization lock; that happens once, when they are created together. A daily run adding 100 visits takes 144–299 ms.
+- **Review after M16 (2026-11-18, `#0016a`):**
+  - A visit can no longer be deleted (`409 visit-not-deletable`, `canDelete` false): its row is what keeps its date from being generated again, so a deleted New or skipped visit came back with the next daily run. Visits are skipped or cancelled; only an edit of the agreement withdraws untouched ones.
+  - When the open-jobs limit cuts a run short, `generated_through` is the day before the first date left out, not the horizon, so "visits exist up to" is true.
+  - The agreements list orders active, paused, ended.
+  - The form starts a new agreement on the organization's today (its time zone, from the loaded organization), not the browser's, and previews only when a schedule field changes.
+  - `scheduled_tasks` is indexed on `due_at` for the claim (D039).
+
+## D042: Plan entitlements next to numeric limits (decided at M18, below)
+- **Date:** 2026-11-16
+- **Decision (proposed):** `PlanPolicy` gains features (portal; API and webhooks) and two limits (active agreements, file storage). A missing feature is `403 plan-feature-unavailable`. A downgrade that would turn features off needs a confirmation (`confirmFeatureLoss`) and keeps the data.
+- **Why:** real SaaS plans differ by feature as much as by quantity; checking both in one domain policy keeps the rules in one tested place (D013). Keeping data on downgrade makes an accidental downgrade reversible.
+- **Alternatives:** refusing the downgrade while a feature is in use (forces the Owner to delete contacts or webhooks first); feature flags outside the plan (a second system for the same question).
+- **Decided at M18 (2026-11-18):** `PlanFeatures` in the domain: the portal on Team and Business, integrations on Business (used from M21). A missing feature is `403 plan-feature-unavailable` with `feature` and the cheapest plan that has it; every contact, quote and request endpoint checks it. A feature is *in use* while it has data that would stop working: the portal while any client has an active contact. A downgrade checks limits first (`plan-downgrade-blocked`), then features in use: `409 plan-feature-loss` with `features` until the Owner repeats it with `confirmFeatureLoss: true`. The audit says what was turned off. Data is kept: contacts lose access at once (the portal filter checks the plan) and get it back with an upgrade. `GET /api/orgs/{orgId}` lists the plan's features and every plan's.
+
+## D043: Uploaded photos are re-encoded with SkiaSharp and stored outside the database (M19)
+- **Date:** 2026-11-16 (proposed); decided 2026-11-19 (M19).
+- **Decision:**
+  - **Pipeline.** An upload is read up to 10 MB (one byte more is `413 photo-too-large`). It is accepted by its first bytes only (JPEG, PNG or WebP signatures), whatever its name or declared type, and the decoder must agree. Anything else is `400 photo-not-accepted`.
+  - **Size before pixels.** The size in pixels is read from the header before any pixel is decoded: at most 12,000 px on a side, 50 megapixels for a JPEG (which decodes at a reduced scale) and 25 for PNG or WebP (which decode whole). Beyond that the answer is `413`. At most two uploads decode at once.
+  - **Re-encoding.** The camera's orientation is applied to the pixels. The first frame is decoded into sRGB, resized to at most 2,560 px on the long edge, plus a 320 px thumbnail. Both are encoded in the upload's format with no colour profile, EXIF, XMP or text. Nothing of the original file but its pixels is stored.
+  - **Storage.** Files go through an `IFileStore` port with a local-directory implementation under keys the application makes: `{organization}/{128 random bits}.{ext}`. A key that does not match that shape is refused before any path is built. The production image creates `/app/data/files` for its non-root user, and Compose mounts a volume there.
+  - **Write order.** Files are written **before** the transaction. Under the organization lock, the photo count (10 per job) and the storage limit are checked again and the row is saved. If anything fails after the write, the files are deleted at once. A crash in between leaves files without a row: nothing serves them, the plan does not count them, and the sweep removes them. A row never points at a missing file, which writing after the commit could not promise.
+  - **Storage limit.** The limit is a `SUM` of the organization's rows under the lock, not the `storage_bytes_used` counter in SPEC-V2 8. Rows are also deleted by cascade (a job, an organization), which a counter would have to follow by hand. The organization's rows are covered by the tenant-first index. `bytes` counts the photo and its thumbnail.
+  - **Clean-up.** Removing a photo or deleting a job writes a `files.delete` outbox message with its keys. Deleting an organization writes one with its folder. The message type has no organization, so the organization's cascade does not delete it. The demo reset deletes organizations without the outbox, so it removes their folders itself. A weekly `files.sweep` task removes files older than a day that no row names, and folders of organizations that no longer exist. It reads each organization in its own scope as the system, inside row-level security.
+  - **Serving.** Photos are served only through the job's or the portal visit's endpoints, with the stored type, `Content-Disposition: inline` under a file name of ours, `nosniff`, and `Cache-Control: private, max-age=3600`.
+  - **CSP.** `img-src` gains `blob:` only, for the preview shown while a photo uploads. Photos are same-origin, so `'self'` already serves them. A pipeline test checks that no other directive changed.
+- **The image library, researched 2026-11-19:**
+  - **SixLabors.ImageSharp 4.1.3** (2026-10-09). Fully managed, and its published advisories are fixed: the September 2026 TIFF and ICC ones from 4.1.2 and 3.2.0 (GHSA-jjfr-hcj7-qf5w and others), the August TIFF fax ones (GHSA-jj3q-cwqj-842r, GHSA-v76p-62qx-wwq2), and the 2025 GIF loop (GHSA-rxmq-m78w-7wmc, CVE-2025-54575). Licence: the Six Labors Split License, Apache 2.0 for open-source use.
+    - The owner first chose it. Building it then showed that from 3.2.0 and 4.0.0 a **build-time licence-key check fails every Release build** ("No Six Labors license found"), so CI and the Docker image would fail.
+    - The free community key needs the owner to apply at licensing.sixlabors.com, names the assembly, and expires.
+    - 3.1.12 has no key check but carries the advisories above, which the NuGet gate would fail. Presented to the owner again.
+  - **SkiaSharp 4.154.0 with SkiaSharp.NativeAssets.Linux.NoDependencies 4.154.0** (both published 2026-10-28, 22 days old), chosen by the owner.
+    - MIT, and no key or account.
+    - The Linux native library needs only glibc (`libpthread`, `libdl`, `libm`, `libc`, `ld-linux`; no fontconfig). Verified in the real image: the seed decoded and re-encoded 13 photos at startup in `aspnet:10.0.15-noble-chiseled-extra`.
+    - Past the August 2026 fix for CVE-2026-58641 (fixed in 4.148). Every later stable release (4.154.1 to 4.157.0) was under two weeks old.
+    - Trade-off: native code in the image, so future decoder fixes come through SkiaSharp releases. `dotnet list package --vulnerable` covers it in CI.
+  - **Sources:**
+    - nuget.org pages and the registration API for both packages (publish dates);
+    - github.com/SixLabors/ImageSharp/security/advisories and the GitHub advisory pages;
+    - docs.sixlabors.com/articles/imagesharp (licence keys);
+    - the package's own `build/SixLabors.ImageSharp.targets`;
+    - github.com/SixLabors/ImageSharp/discussions/3129;
+    - herodevs.com/vulnerability-directory/cve-2026-58641;
+    - the SkiaSharp.NativeAssets.Linux.NoDependencies description.
+- **Alternatives:** `bytea` in PostgreSQL (simple, but bloats the database and its backups); storing files as uploaded (keeps location metadata and trusts the client's content type); writing files after the commit (a failed write leaves a row without its file); a storage counter (drifts under cascades).
+
+## D044: API keys and HMAC-signed webhooks with an SSRF guard (M21)
+- **Date:** 2026-11-16, decided 2026-11-21
+- **Decision:**
+  - **Keys.** `thk_` and 32 random bytes in base64url (47 characters), shown once. Only the SHA-256 hash is stored (unique index), with the first 12 characters as a visible prefix. Optional expiry within 366 days; revocation is immediate. Two access levels with fixed permissions (`ApiKeyPermissions`): read-only (clients, jobs, agreements read) and read-write (plus `clients.write`, `jobs.create`, `jobs.work`, `jobs.manage`). Never administration, whoever created the key.
+  - **Authentication.** `ApiKeyMiddleware` runs after the cookie schemes and before authorization, antiforgery and the rate limiter:
+    - a bearer request that also carries a session or portal cookie is refused (`400 credentials-conflict`);
+    - an endpoint without `.AllowApiKey()` refuses the key (`403 api-key-not-allowed`) before any lookup;
+    - the key is looked up in a scope of its own, as the system inside the organization the route names, so the tenant filter and row-level security apply. Another organization's key is simply not there, and answers `404 organization-not-found` like an unknown key or a stranger. No bypass and no definer function were needed, although SPEC-V2 8 approved one;
+    - revoked or expired → `401 api-key-invalid`; a plan without integrations → `403 plan-feature-unavailable`;
+    - otherwise the tenant filter enters the organization as the key (`TenantContext.EnterAsApiKey`) with the key's permissions. Antiforgery is skipped (no cookie, nothing to forge). A global limiter counts 120 requests a minute per key; sessions are not limited by it.
+  - **Who a key is.** `UserId` is the key's creator, so `created_by` columns keep naming a person. The audit names the key ("API key <name>", `actor_kind = api_key`, `actor_ref` = the key). A key's change is nobody's own, so its creator is notified like anyone else. Last use is written at most once a minute.
+  - **Events.** The audit writer, which sees every change at save time, maps SPEC-V2's catalog onto domain events (`WebhookTriggers`). It writes a `webhooks.fan-out` message in the same save, with an event id and a snapshot of the job or request as it is after the change. The fan-out, as the system in the organization, queues one `webhooks.deliver` message per enabled subscribed endpoint, with the body written once. Retries and "deliver again" send the same bytes and the same `id`. Generated visits are events too: a mirror of jobs needs them.
+  - **Delivery.** Each message is one attempt. It signs with the current secret, plus the previous one during its 24-hour overlap, as `t=<unix>,v1=<hex HMAC-SHA256(secret, "t.body")>[,v1=…]`. It records the attempt (status, duration, class of error, never the response body) and the endpoint's failure window under a row lock on the endpoint, then fails the outbox message so the dispatcher retries. Outbox types may now carry their own retry schedule: webhooks use 1 m, 5 m, 30 m, 2 h, 4 h, 8 h and 10 h (eight attempts over about 24.6 hours). Three days of failures with no success disable the endpoint (`webhook.disabled`, by the system), which notifies the Owners (`NotificationType.WebhookDisabled`) and stops the retries.
+  - **The guard.** `GuardedWebhookSender` is one `HttpClient` whose `SocketsHttpHandler` has a `ConnectCallback`:
+    - it resolves the host itself and refuses the whole host if any address is not public unicast. Refused: loopback, private, carrier-grade NAT, link-local (the metadata address), documentation, benchmarking, multicast and reserved, unique-local and site-local, and IPv4 carried in IPv6 (mapped, compatible, NAT64, 6to4, Teredo), judged as that IPv4;
+    - it connects to an address it checked, so there is no second lookup to rebind;
+    - no redirects (a `3xx` is a failure), no proxy, no cookies, 10 seconds;
+    - a refusal is logged as a security event with the host and port, never the path.
+
+    In Development only, `Webhooks:AllowedReceiver` names one local receiver (`tools/webhook-receiver.mjs`) that may be `http` and private, matched on host and port. Tests replace the resolver; no test reaches the network.
+  - **Secrets.** `whsec_` and 32 random bytes in hex, shown once, stored with Data Protection under a purpose of their own (the key ring is the database's, K1). Rotation keeps the previous secret for 24 hours.
+  - **Endpoints.** At most five per organization (checked under the organization lock), `https` only, no credentials in the URL, events from the catalog. The audit names the host only, since a path may carry the customer's token. Delivery log rows go after 30 days, in the organization's daily run that already removes old notifications (D050). Redelivery and test events are audited.
+  - **Plan.** Every key, endpoint and webhook route checks the Business plan, and so do key authentication, the fan-out and delivery: endpoints kept from Business stay quiet below it. A downgrade counts usable keys and enabled endpoints as integrations in use (`plan-feature-loss`).
+  - **Edits carry no version.** Every delivery updates its endpoint's row (the failure window), so a version would only say that a delivery happened. Edits, rotation and removal take the row lock that deliveries take, one after the other; two people editing one endpoint at once: the last save wins.
+  - **The page.** Settings → Integrations reads the plan's features from the organization the shell has loaded and asks the API only when integrations are included. The Settings page now hands a changed plan to the shell, so the navigation follows a plan change without a reload. Keys and secrets appear in a dialog that Escape and the backdrop do not close, with a copy button.
+- **Findings in the browser pass (production image):**
+  - Saving an edited endpoint answered 409: the page sent the version it had loaded, and a delivery had changed it since. Regression test first (failed with 409), then the rule above.
+  - After a shown-once dialog, focus fell to the page's body (the button that opened it was disabled while busy). The dialog now opens after the action, and focus goes to a named place: the key form, "Add an endpoint" or the endpoint's "New secret".
+  - At 375 px the page scrolled sideways with the delivery log open: a visually hidden header label escaped the table's scroll box. The box is now positioned, focusable and labelled (axe asked for a keyboard way to scroll it).
+  - On Team, the page's two refused requests showed as console errors; it now knows the plan before asking.
+  - The key form showed "Name the key…" after a successful create, as soon as focus left the empty field. The new-item forms now show errors only after a save is tried.
+  - In Development, a body that is not UTF-8 JSON is a 500 with the exception (minimal APIs throw there on purpose); every other environment answers 400, now covered by a test.
+- **Why:** receivers know this signing pattern from widely used platforms (a timestamp against replays, a version prefix for rotation). The SSRF guard at connection time is the part most implementations miss: a URL checked when it is saved can resolve elsewhere later. Finding keys inside the route's organization keeps layer 6 (D038) intact, at the cost of requiring the organization id in the path, which the routes already have.
+- **Alternatives:** OAuth client credentials (more than a small-business integration needs); a key lookup across organizations through a definer function (approved, but not needed); signing without a timestamp (replayable); one outbox message per event with a loop over endpoints (one failing endpoint would hold back the others' retries); checking the URL only when it is saved (DNS can change).
+
+## D045: v2 numbering and documents (M13)
+- **Date:** 2026-11-16
+- **Decision:** v2 continues the milestone numbers (M13 is this plan, M14–M23 the work) and the branch rule `#00nn-…`, so the CI branch-name check and the history stay uniform. `docs/SPEC-V2.md` holds the v2 specification while it is being built; `SPEC.md` stays the v1 contract until M23 merges the two. Story ids continue in `docs/USER-STORIES.md`.
+- **Why:** a separate document keeps what is built apart from what is planned while the work is in progress, without rewriting `SPEC.md` up front.
+- **Trade-offs:** two specifications for about ten milestones; SPEC-V2 names the `SPEC.md` section wherever it changes a v1 rule.
+
+## D046: The dispatch board: one week query, one move command, Move to for keyboards (M17)
+- **Date:** 2026-11-18
+- **Decision:**
+  - **Reading.** `GET /board` returns one week, Monday to Sunday in the organization's zone. `week` may be any day of it; the default is the current week. It returns:
+    - the week's cards, filtered by client and status;
+    - the open jobs with no day, nearest due first, capped at 50 with the total (the jobs list has the rest);
+    - the load per person and day, a SQL `GROUP BY` of estimates over jobs that are not cancelled, ignoring the filters so that a filter never hides how full a day is;
+    - the people: active members whose role can work on jobs, plus a former member who still has a card that week;
+    - `canPlan` (`jobs.manage`), so the page never re-derives permissions (D008).
+  - **Moving.** `POST /jobs/{id}/schedule` (`jobs.manage`) takes the assignee, the day (or none), the version shown and `moveDueDate`. One domain method, `Job.Schedule`, applies it:
+    - closed jobs are refused (`409 job-closed`);
+    - a day after the due date is refused (`409 after-due-date`) unless the due date moves along;
+    - a New job given a person and a day becomes Scheduled through the ordinary transition;
+    - no day keeps the person and the status, as the job form allows (SPEC-V2 5.2 as built);
+    - a visit moved by hand is marked `changed_by_hand`;
+    - the audit entry reads "Moved JOB-0042 on the board: assignee, scheduled date".
+  - **Why a command and not `PUT /jobs/{id}`:** a PUT replaces every field, so the board would have to send fields it does not show, and an edit made meanwhile to the title would conflict with a move. The board changes two fields, so it gets its own audited step with the same version check.
+  - **Capacity.** `organizations.daily_capacity_minutes`, 60–1440 minutes, default 480 (SPEC-V2 5). `PATCH /orgs/{id}` takes it as an optional field, so an older client that sends only the name and time zone keeps it. Settings asks for hours.
+  - **No optimistic moves.** A card stays where it is until the API answers; then the board reloads (new versions, new load). A refused move needs no rollback, and a conflict shows what the other person did.
+- **Deviations from SPEC-V2 4.3, logged here:**
+  - **Arrow-key moves are left out.** "Move to…" on every card gives the keyboard path WCAG 2.5.7 asks for: any person, any day, any week, or back to "Not scheduled". Arrow keys on the grid would need a roving focus that competes with the screen reader's own table navigation (the grid is a table with row and column headers). They can be added later without changing the API.
+  - **The day-by-day list is used below 1024 px, not 768.** The seven columns need about 900 px; at 768 they squeezed each card to about 90 px. Measured in the browser pass at 375/768/1024/1280.
+- **Findings in the browser pass (production image, real CSP):**
+  - **CSP.** CDK drag-and-drop loads its "resets" as a runtime `<style>` on the first pickup. `CspSafeStyleLoader` (D023) skips it, so the rules (`.cdk-drag-preview` in `@layer cdk-resets`, and `pointer-events: none` inside the preview and placeholder) are in `styles.css`. The layer is declared before Tailwind's, so it ranks below every utility, as the CDK intends. A spec fails if picking up a card inserts a `<style>`, and was seen to fail without the loader. Re-check on every CDK upgrade.
+  - **DI.** Cards first rendered through `ngTemplateOutlet`, whose embedded views take their injector from where the template is declared. Each `cdkDrag` therefore found no `cdkDropList`, became a free drag and never dropped. Cards are now a component placed inside each list. A spec checks every drag's container, and was seen to fail on the previous page.
+  - **Date field.** Binding the day input's `[value]` to a signal its own input handler set made Chrome wipe the whole date when one part was cleared, because a half-typed date reads as `""`. The value is now written once and read on submit. "Half-typed" is asked of `validity.badInput` at that moment, because clearing the last part fires no input event. This is checked in Chromium by a script, since jsdom has no date segments.
+  - **Overflow and focus.** Screen-reader text inside the scrolling grid escaped it, because absolutely positioned elements use the nearest positioned ancestor, and widened the page at 1024 px; the scroll area is now `relative`. After a keyboard move, focus goes to the moved card's "Move to…", or to the heading when the card left the week.
+- **Indexes:** none added. EXPLAIN as `tenant_hub_app` with 500 jobs per organization: week cards 0.48 ms, queue 0.14 ms, load 0.22 ms, each through `ix_jobs_organization_id_client_id` (PROGRESS, Measured results). An `(organization_id, scheduled_on)` index is the change to make if one organization reaches tens of thousands of jobs.
+- **Seed:** one-off demo jobs get estimates (60–210 minutes, none on every seventh), taken from the job's index rather than the seeded random sequence so the rest of the demo data is unchanged.
+- **Alternatives:** a client-side week assembled from `GET /jobs` (one request per filter combination and the load computed in the browser); optimistic moves with rollback (more state, and a conflict would first show the wrong place); a separate "capacity per member" (SPEC-V2 out of scope).
+
+## D047: Quotes and work requests in the portal (M18)
+- **Date:** 2026-11-18
+- **Decision:**
+  - **Quotes (SPEC-V2 5.4).**
+    - The approval lives on the job (`approval_status` and who and when). Staff with `portal.manage` send a New or Scheduled job with a quoted amount, for a client with an active contact.
+    - While the approval is Pending or Declined, the job cannot move to In progress (`409 quote-not-approved`). This is the one condition added to the v1 transition table; the transition options show it as the reason.
+    - A contact decides once. The decision records the approved amount, the contact and an optional comment of up to 1,000 characters. The job's version check makes two contacts deciding at once one decision; the loser gets `409 quote-already-decided`.
+    - Jobs from before quotes default to NotRequested and behave exactly as in v1.
+  - **Reset.** Changing the amount *or the client* of a Pending or Approved quote resets it to NotRequested and records `job.quote_reset`. Wider than SPEC-V2 5.4, which names only an approved quote's amount: a pending quote with a new amount would otherwise be approved for a price the client never saw, and a new client's contacts would decide on another client's quote.
+  - **Work requests (SPEC-V2 5.5).**
+    - A request is client-owned. It stays Open until converted or declined, with no other moves. A contact may have at most 10 open requests, and the preferred day must not be before the organization's today.
+    - Converting is the job form, prefilled from the request through the URL; saving posts to `/requests/{id}/convert`. That creates the job (limit-checked like any new job) and converts the request in one transaction, through a hook in `JobCommands.CreateAsync`. The job is always for the request's client, whatever the form says, so the contact can follow it. It also needs `jobs.create`, checked in the handler, since a route declares one permission (D028).
+    - Declining needs a reason of 1–500 characters, which the contact reads.
+    - Deleting a job that a request became (a New job can be deleted) clears the link; the request stays converted. Otherwise the foreign key would turn the delete into a 500.
+  - **Staff screens:** the job page's "Client approval" panel (`canSend` and `cannotSend` from the API); the Requests inbox with the status in the URL and an open count in the navigation; the client page's portal contacts.
+  - **Portal screens:** its own lazy area and layout, and the 401 from a portal call goes to that portal's sign-in. Two defects found in the browser pass and fixed, each with a regression spec shown failing first:
+    - a link followed over an already open sign-in page changes only the fragment, which the page never read;
+    - a session answer from before the sign-in, arriving after it, put the contact back to signed out.
+- **Alternatives:** a separate quotes table (a job has one price; history is in the audit log); converting by a server-side copy without the form (staff could not adjust the job before it exists); keeping a deleted job's link (a dangling reference).
+
+## D048: Checklists belong to the job; ticking is work, not an edit (M19)
+- **Date:** 2026-11-19
+- **Decision:**
+  - **Where it lives.** The checklist is part of the `Job` aggregate (a child collection in `checklist_items`). The job decides who may change it: whoever may edit the job, while it is New, Scheduled or In progress. A completed or cancelled job's checklist and photos stay as they are until it is reopened (`409 job-closed`), since they are what the client signs off.
+  - **The precondition.** Completed is refused while a required item is open (`409 checklist-incomplete` with `openItems`). The transition options show the same reason, and the domain tests run it against every v1 transition. Every loader that can move a job to Completed includes the checklist. A test completes through the API, so a missing include would show.
+  - **One writer.** Checklist changes and status changes take the job's row lock (`FOR NO KEY UPDATE`). Without it, an untick racing a completion left a completed job with an open required item in the first round of a race test. With it, eight rounds hold.
+  - **Ticking.** Ticking records who and when, but leaves the job row (and its version) alone, so ticking never makes someone's job edit a conflict. Adding, editing, removing or moving an item on a visit marks it changed by hand (SPEC-V2 5.1), like any edit.
+  - **Agreements.** An agreement's checklist template (`jsonb`, at most 30 items) is copied into each generated visit. Following visits take a changed template too, as long as nothing on their checklist is ticked: a visit being worked through keeps the list it was started with.
+  - **Client sign-off.** On the job: `client_feedback`, its text, when, and the contact (an extra column beyond SPEC-V2 8, so staff see who answered). Once per completed visit; reopening clears it. Two contacts at once make one sign-off through the version check.
+  - **Portal.** A visit's checklist and photos are shown only once it is completed. `checklist_items` and `attachments` have no client of their own, so their client policy (`EnableClientIsolationThroughJob`) reads `jobs` under that table's policies. A coverage test requires it for every table of a job's rows.
+  - **Mutation checks.** Without that policy, the two row-level security tests fail. Without the portal handler's client filter, the policy alone keeps the portal matrix green.
+- **Alternatives:** the checklist as its own aggregate (then the precondition needs the caller to pass it in, and a forgotten load is silent); bumping the job's version on every tick (concurrent edits and ticks would conflict all day); an optimistic retry instead of the row lock (more code for the same order).
+
+## D049: The session cookie is not reissued on every request (M19)
+- **Date:** 2026-11-19
+- **Found:** a staff photo came back with `Cache-Control: no-cache, no-store`, not the `private` cache SPEC-V2 5.6 asks for.
+  - The security stamp is validated on every request (D022's zero interval, so a password change ends other sessions at once).
+  - Identity's validator also asks the cookie handler to renew the cookie after each check.
+  - So every staff response carried a new `Set-Cookie`, and the handler marks such responses `no-store`.
+- **Decision:** after the validator runs, `ShouldRenew` is set back to false. The stamp is still checked on every request, and sliding expiration still renews the cookie once half of its seven days have passed. The photo test fails without the change; the account and session tests pass with it.
+- **Alternatives:** a cache header only on photo routes (overwritten by the handler anyway); a longer validation interval (a changed password would leave other sessions open for that long).
+
+## D050: Notifications come from audited changes through the outbox (M20)
+- **Date:** 2026-11-21
+- **Decision:**
+  - **Where they start.** The audit writer already sees every domain event at save time. For the changes in SPEC-V2 5.7 it also writes a `notifications.fan-out` outbox message in the same save, so a rolled-back command notifies nobody (a stale-version edit is the test). The changes are:
+    - a job created with, or given, an assignee;
+    - a rescheduled or cancelled job with an assignee;
+    - a quote approved or declined;
+    - a request submitted;
+    - a problem reported;
+    - an agreement held at its limit.
+
+    Changes the system makes for an agreement (generated or following visits) notify nobody, or one edited agreement would send a message per future visit.
+  - **Who.** The handler runs as the system inside the organization. It takes the people the change names (assignee, quote sender) and, where SPEC-V2 5.7 says so, the managers (whoever holds `jobs.manage`). It keeps active members only and drops the actor.
+  - **Once.** Each notification records its source (the outbox message id, or the organization and day for the digest), and a unique index on organization, source and person backs it. A message delivered twice notifies nobody twice.
+  - **Email.** An email is queued in the same save when the person's preference for that type is on. SPEC-V2's defaults apply until they choose: everything on except rescheduled or cancelled visits. Emails link into the app and to `account/notifications`; they carry no token and no tracking.
+  - **The digest.** A per-organization scheduler task (`notifications.digest`):
+    - It is created with the organization (and by the migration for existing ones) and moved when the time zone changes.
+    - It runs at 07:00 local, daylight-saving days included.
+    - It sends assignees their overdue jobs and managers the organization's count, and nothing when nothing is overdue.
+    - The same run deletes the organization's notifications older than 90 days, so retention needs no cross-tenant task.
+  - **Reading.** `GET /notifications` is the caller's own, newest first, with the unread count. `POST /notifications/read` takes ids or `all`; ids that are not the caller's are ignored. Marking read is a person's reading state, not organization data, so it writes no audit entry (the matrix records why).
+  - **Preferences.** `GET/PUT /api/me/notification-preferences`. One row per person and type in `notification_preferences`, which is not tenant-owned (approved with SPEC-V2 8).
+  - **The seed.** Its replayed months of history notify nobody (`NotifyNothing` on the replay's contexts). The portal story that happens "today" does, so the demo's managers find a few real notifications under the bell.
+  - **The bell.** It asks for the count on every navigation and every minute while the tab is visible, and not at all while it is hidden (checked in Chromium: no request in 65 s hidden, one on return). The panel is a CDK connected overlay pushed into the viewport. Following an item marks it read; Escape or a click outside closes the panel and returns focus to the bell.
+- **Findings in the browser pass:**
+  - At 375 px the panel ran off the left edge. Neither axe nor the overflow check can see a fixed overlay, so a bounding-box check was added and the overlay now pushes into the viewport.
+  - "Brightline Cleaning Co." ended a digest sentence and every email footer with a doubled full stop. A regression test was shown failing first; the texts no longer end with the name.
+- **Alternatives:** explicit calls from each handler (easy to forget one, and the audit writer already sees every change); a separate retention task across tenants (would need a bypass); push or websockets (out of scope; the 60 s count is enough).
+
+## D051: Exports stream CSV with a byte-order mark and neutralized cells (M21)
+- **Date:** 2026-11-21
+- **Decision:**
+  - **Format.** UTF-8 with a byte-order mark, commas, CRLF between records, quotes only when a field holds a comma, a quote or a line break. Times are in the organization's time zone as `yyyy-MM-dd HH:mm[:ss]`, and the audit header names the zone. Amounts are `0.00` with a full stop.
+  - **Neutralizing.** A cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading apostrophe (the OWASP CSV-injection advice). It is applied to every cell; the product writes no negative numbers, so no value of its own is changed by it.
+  - **Streaming.** The export is checked first (range, permission, plan), so a refusal is still a problem response. Then rows go from `AsAsyncEnumerable` through a 16 KB `StreamWriter` to the response. Names of people come from the organization's members, read once; client names come from a correlated subquery, as in the list. Measured: 50,000 audit entries (9.8 MB of CSV) streamed with at most 0.4 MB of live heap above the baseline (PROGRESS, Measured results).
+  - **In the browser.** Plain download links (`<a download>`), so the browser writes the stream to disk and nothing is held in the page. The audit export takes the filter's days, or the last 30 when none are chosen; the link is replaced by a hint beyond 366 days.
+- **Why:** without the mark, Excel opens UTF-8 as the local code page and breaks names with accents. Without the apostrophe, a client named `=HYPERLINK(…)` becomes a live formula in whoever opens the file.
+- **Alternatives:** `.xlsx` (a dependency and no streaming); tab-separated values (Excel opens them as one column on some locales); neutralizing only text columns (one more rule to get wrong).
+
+## D052: The second journey runs the production image in an E2E environment (M22)
+- **Date:** 2026-11-25
+- **Decision (owner's choice, 2026-11-25):** criterion 20 ends with a signed webhook reaching a test receiver, which the production image refuses by design (D044: private addresses are never a target, and the named local receiver was Development only).
+  - **The environment.** `Webhooks:AllowedReceiver` is honoured in Development and in an environment named exactly `E2E`, nowhere else (`WebhookReceiverPolicy`; a test pins Production, Staging, Testing and look-alike names). Every other switch checks `IsDevelopment()`, so E2E behaves like Production: the same CSP and headers, HSTS, JSON logs, no OpenAPI.
+  - **The stack.** `docker-compose.e2e.yml` adds the receiver (`tools/webhook-receiver.mjs` in `node:24.20.0-alpine3.24`, now with `--host` and `GET /events`) and sets the environment. It also raises the per-address limits (sign-up and sign-in, invitations, portal links): every journey comes from one address, and runs back to back met them. The limits themselves stay covered by the integration tests. CI's end-to-end job sets `COMPOSE_FILE` to both files, so both journeys run against one stack.
+  - **The journey** (`tests/e2e/visit-journey.spec.ts`): an Owner signs up, confirms the address, moves to Business and invites a Member; an agreement whose one visit falls today; the visit moved to the Member on the board by keyboard (the announcement checked); the quote sent; the contact signs in from the Mailpit link and approves it; the Member starts the visit, ticks the required item, uploads a PNG made in the test and completes it; the contact sees the proof and confirms. The test registers the receiver's endpoint through the API as the Owner (the form takes `https` only), keeps the secret from the answer, and checks every event's signature with its own implementation of the documented algorithm.
+  - **Checks on every page.** axe after animations settle (a dialog fading in has blended colours for a moment), and a watch on each browser context that fails the journey on a console error, an uncaught exception or a CSP violation. The watch was shown to catch an inline script injected on purpose.
+- **Why:** the journey should exercise the image as it is deployed. Running it in Development would change the logging, the error details and the API explorer; checking only the delivery log would leave the signed delivery to the integration tests.
+- **Alternatives:** the stack in Development; the delivery log only (criterion 20 partly met); a receiver on a public address range inside the Docker network with a certificate the image trusts (no product change, but it takes over real addresses inside the container and needs a CA in the image).
+
+## D053: Hosting revisited for v2: still no hosted demo (M23)
+- **Date:** 2026-11-25
+- **Decision (owner):** no hosted demo for v2.0.0, as for v1 (D035). The demo stays the one-command run (`cp .env.example .env`, then `docker compose up --build --wait`), with demo data and "Try as a client" in demo mode.
+- **What v2 needs from a host:** PostgreSQL; a small persistent disk for photos (D043); and an app that stays running, because the outbox dispatcher and the scheduler run inside it (D039). A host that scales to zero would delay emails and webhooks until a visit wakes it. Free tiers that sleep or lack a disk no longer fit.
+- **Findings (official pricing pages, read 2026-11-25), for the app, PostgreSQL and a 1 GB disk, always on:**
+  - **Fly.io:** shared-cpu-1x 512 MB $3.69 a month, volumes $0.15 per GB, Managed Postgres "Developer" $4 a month; a personal organization with a card gets $5 of usage a month; TLS included. About $7.85 a month, about $3 after the allowance ([Fly pricing](https://docs.fly.io/about/pricing)). The recommended hosted option: the least to maintain at the lowest cost.
+  - **Hetzner Cloud:** CPX02 (1 vCPU, 1 GB RAM, 20 GB disk, IPv4 included) €5.49 a month excluding VAT in Helsinki, €6.49 in Germany; CPX12 (2 GB) €9.99. The stack would run from this repository's Compose file plus a TLS proxy, and the owner would maintain the server ([Hetzner Regular Performance](https://www.hetzner.com/cloud/regular-performance/)).
+  - **Railway Hobby:** $5 a month including $5 of usage; RAM $10 per GB a month, vCPU $20 per vCPU a month, volumes $0.15 per GB; always on. About $7–8 a month, an estimate from those rates ([Railway pricing](https://railway.com/pricing)).
+  - **Render:** a 512 MB web service $7 a month, persistent disk $0.25 per GB, Postgres from $6: about $13.25. Its free web services sleep after 15 minutes (about a minute to wake) and cannot attach a disk, and free databases expire after 30 days ([Render pricing](https://render.com/pricing), [Render free tier](https://render.com/docs/free)).
+- **Why:** the owner prefers no running cost and no accounts to maintain at this stage; every hosted option needs an account with a payment method.
+- **If hosting is added later:** the steps in D035 still apply (demo mode, forwarded headers, HTTPS required, base images pinned by digest), plus a persistent volume for `Files__Root` and one always-on instance.
+
+## D054: One specification, as built (M23)
+- **Date:** 2026-11-25
+- **Decision:** `docs/SPEC-V2.md` is merged into `docs/SPEC.md`, which now describes v2.0.0 as built, and SPEC-V2 is removed. v1's section numbers stay where they were (sections 1–3, 4.1, 5.1–5.6, and the single sections), because code comments cite them; the v2 sections were numbered once after them (3.5–3.7, 4.2–4.10, 5.7–5.15), "later" and "out of scope" moved to 4.11 and 4.12, and the criteria are 1–21. Section 12 maps every earlier `SPEC-V2 x.y` reference, which about 200 code files and the older decisions and briefs still use, to its new place. The user stories' v2 headings name their sections.
+- **Checked against the code while merging:** the 105 routes of the OpenAPI document; the permission names; read-write API keys also get `jobs.work`; reset and verification tokens are protected by Data Protection and the security stamp rather than stored hashes; the column lists of the v2 tables; v2 added no tenant bypass; the policies are enabled, not forced (criterion 12 said "forced").
+- **Why:** one document a reader can trust, without editing 200 files' comments to new numbers, which would be churn with its own risk of mistakes.
+- **Alternatives:** renumbering everything and rewriting the comments; keeping two documents.

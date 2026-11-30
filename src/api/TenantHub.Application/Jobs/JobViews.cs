@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using TenantHub.Application.Abstractions;
 using TenantHub.Domain;
 using TenantHub.Domain.Jobs;
+using TenantHub.Domain.Memberships;
 using TenantHub.Domain.Organizations;
 
 namespace TenantHub.Application.Jobs;
@@ -26,6 +27,11 @@ public sealed record JobView(
     DateOnly? ScheduledOn,
     DateOnly? DueOn,
     decimal? QuotedAmount,
+    int? EstimatedMinutes,
+    Guid? AgreementId,
+    string? AgreementTitle,
+    DateOnly? OccurrenceOn,
+    bool ChangedByHand,
     bool IsOverdue,
     DateTimeOffset CreatedAt,
     string CreatedByName,
@@ -35,7 +41,28 @@ public sealed record JobView(
     bool CanEdit,
     bool CanAssign,
     bool CanDelete,
-    IReadOnlyList<JobTransitionOption> Transitions);
+    bool CanSkip,
+    IReadOnlyList<JobTransitionOption> Transitions,
+    JobQuoteView Quote,
+    JobFeedbackView? ClientFeedback = null);
+
+/// <summary>The client's sign-off on the completed visit (SPEC-V2 5.6): confirmed, or a problem in their words, and who.</summary>
+public sealed record JobFeedbackView(ClientFeedback Kind, string? Text, DateTimeOffset At, string? ByName);
+
+/// <summary>
+/// The quote panel (SPEC-V2 5.4): where the approval stands, who decided, and whether the caller can send it now.
+/// <see cref="CannotSend"/> says why not to someone who could (null for those without <c>portal.manage</c>).
+/// </summary>
+public sealed record JobQuoteView(
+    JobApprovalStatus Status,
+    DateTimeOffset? SentAt,
+    string? SentByName,
+    decimal? ApprovedAmount,
+    DateTimeOffset? DecidedAt,
+    string? DecidedByName,
+    string? Comment,
+    bool CanSend,
+    string? CannotSend);
 
 public static class JobErrors
 {
@@ -85,8 +112,11 @@ public sealed class JobViews(IAppDbContext db, ITenantContext tenant, IIdentityS
 
     public async Task<JobView> ForAsync(Job job, CancellationToken cancellationToken)
     {
-        var names = await NamesAsync([job.ClientId], [job.AssigneeUserId, job.CreatedByUserId], cancellationToken);
+        var names = await NamesAsync([job.ClientId], [job.AssigneeUserId, job.CreatedByUserId, job.ApprovalSentByUserId], cancellationToken);
         var today = await TodayAsync(cancellationToken);
+        var agreementTitle = job.AgreementId is { } agreementId
+            ? await db.Agreements.Where(a => a.Id == agreementId).Select(a => a.Title).SingleOrDefaultAsync(cancellationToken)
+            : null;
         var actor = Actor();
         return new JobView(
             job.Id,
@@ -103,6 +133,11 @@ public sealed class JobViews(IAppDbContext db, ITenantContext tenant, IIdentityS
             job.ScheduledOn,
             job.DueOn,
             job.QuotedAmount,
+            job.EstimatedMinutes,
+            job.AgreementId,
+            agreementTitle,
+            job.OccurrenceOn,
+            job.ChangedByHand,
             job.IsOverdue(today),
             job.CreatedAt,
             names.GetValueOrDefault(job.CreatedByUserId, "A former member"),
@@ -111,7 +146,56 @@ public sealed class JobViews(IAppDbContext db, ITenantContext tenant, IIdentityS
             job.Version,
             CanEdit: job.CanEdit(actor),
             CanAssign: actor.CanManage,
-            CanDelete: actor.CanManage && job.Status is JobStatus.New or JobStatus.Cancelled,
-            job.OptionsFor(actor));
+            // Visits are skipped or cancelled, never deleted (their row stops the date being generated again).
+            CanDelete: actor.CanManage && job.AgreementId is null && job.Status is JobStatus.New or JobStatus.Cancelled,
+            // Skipping is cancelling a visit with a fixed reason: who may cancel, for visits of an agreement (SPEC-V2 2.2).
+            CanSkip: job.AgreementId is not null && tenant.HasPermission(Permissions.AgreementsManage)
+                && job.AllowedFor(actor).Contains(JobStatus.Cancelled),
+            job.OptionsFor(actor),
+            await QuoteAsync(job, names, cancellationToken),
+            await FeedbackAsync(job, cancellationToken));
+    }
+
+    private async Task<JobFeedbackView?> FeedbackAsync(Job job, CancellationToken cancellationToken)
+    {
+        if (job.ClientFeedback is not { } kind)
+        {
+            return null;
+        }
+
+        var by = job.ClientFeedbackByContactId is { } contact
+            ? await db.ClientContacts.Where(c => c.Id == contact).Select(c => c.Name).SingleOrDefaultAsync(cancellationToken)
+            : null;
+        return new JobFeedbackView(kind, job.ClientFeedbackText, job.ClientFeedbackAt!.Value, by);
+    }
+
+    private async Task<JobQuoteView> QuoteAsync(Job job, IReadOnlyDictionary<Guid, string> names, CancellationToken cancellationToken)
+    {
+        var decidedBy = job.ApprovalDecidedByContactId is { } contact
+            ? await db.ClientContacts.Where(c => c.Id == contact).Select(c => c.Name).SingleOrDefaultAsync(cancellationToken)
+            : null;
+        string? cannotSend = null;
+        var mayManage = tenant.HasPermission(Permissions.PortalManage);
+        if (mayManage)
+        {
+            var plan = await db.Organizations.Where(o => o.Id == tenant.OrganizationId).Select(o => o.Plan).SingleAsync(cancellationToken);
+            cannotSend = !PlanFeatures.Includes(plan, PlanFeature.Portal)
+                ? $"Quotes for approval come with the client portal, part of the {PlanFeatures.CheapestWith(PlanFeature.Portal)} plan."
+                : JobQuotes.WhyNotSend(job.Status, job.QuotedAmount, job.ApprovalStatus)
+                    ?? (await db.ClientContacts.AnyAsync(c => c.ClientId == job.ClientId && c.RemovedAt == null, cancellationToken)
+                        ? null
+                        : "Add a portal contact to the client first: they are the ones who approve.");
+        }
+
+        return new JobQuoteView(
+            job.ApprovalStatus,
+            job.ApprovalSentAt,
+            job.ApprovalSentByUserId is { } sender ? names.GetValueOrDefault(sender, "A former member") : null,
+            job.ApprovedAmount,
+            job.ApprovalDecidedAt,
+            decidedBy,
+            job.ApprovalComment,
+            CanSend: mayManage && cannotSend is null,
+            cannotSend);
     }
 }

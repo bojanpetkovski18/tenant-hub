@@ -3,12 +3,19 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using TenantHub.Application.Abstractions;
+using TenantHub.Application.Agreements;
 using TenantHub.Application.Demo;
+using TenantHub.Application.Jobs;
+using TenantHub.Application.Organizations;
 using TenantHub.Application.Tenancy;
+using TenantHub.Domain.Agreements;
 using TenantHub.Domain.Clients;
 using TenantHub.Domain.Jobs;
 using TenantHub.Domain.Memberships;
+using TenantHub.Domain.Notifications;
 using TenantHub.Domain.Organizations;
+using TenantHub.Infrastructure.Background;
 using TenantHub.Infrastructure.Data;
 using TenantHub.Infrastructure.Identity;
 
@@ -25,13 +32,35 @@ namespace TenantHub.Infrastructure.Seed;
 public sealed partial class DemoSeeder(
     AppDbContext db,
     UserManager<AppUser> users,
+    IIdentityService identity,
     DbContextOptions<AppDbContext> options,
+    IFileStore files,
+    IPhotoProcessor photos,
     TimeProvider time,
     ILogger<DemoSeeder> logger)
 {
+    /// <summary>What a Brightline visit asks for (M19): copied from its agreement, ticked by the cleaner before completing.</summary>
+    private static readonly IReadOnlyList<(string? Text, bool? Required)> VisitChecklist =
+    [
+        ("Vacuum all floors", true),
+        ("Empty the bins", true),
+        ("Wipe kitchen surfaces", true),
+        ("Water the plants", false),
+    ];
+
+    /// <summary>A one-off job's proof, added by whoever completes it.</summary>
+    private static readonly IReadOnlyList<(string Text, bool Required)> JobChecklist =
+    [
+        ("Agree the scope with the client on arrival", true),
+        ("Leave the site tidy", true),
+    ];
+
+    /// <summary>How far back completed work has photos: enough for the portal's past visits, few enough files.</summary>
+    private static readonly TimeSpan PhotosSince = TimeSpan.FromDays(21);
+
     public const string PasswordSetting = "DEMO_PASSWORD";
 
-    internal const string BrightlineSlug = "brightline-cleaning-co";
+    public const string BrightlineSlug = "brightline-cleaning-co";
     internal const string HarborPineSlug = "harbor-pine-landscaping";
 
     private static readonly SeedPerson[] People =
@@ -72,6 +101,21 @@ public sealed partial class DemoSeeder(
             Person("sam@tenanthub.example", Role.Admin),
             Person("leo@harborpine.example", Role.Member),
         ]);
+
+    // Repeating work (M16): the visits are generated and, in the past, done by the assignee.
+    private static readonly SeedAgreement[] BrightlineAgreements =
+    [
+        new("Weekly office cleaning", Recurrence.Weekly([DayOfWeek.Monday, DayOfWeek.Thursday]), 28, "maya@brightline.example", 180m, 120),
+        new("Window cleaning", Recurrence.Weekly([DayOfWeek.Tuesday], everyWeeks: 2), 35, "noah@brightline.example", 140m, 90),
+        new("Monthly deep clean", Recurrence.MonthlyOnWeekday(WeekOfMonth.Last, DayOfWeek.Friday), 70, "maya@brightline.example", 420m, 240),
+    ];
+
+    // Free plan, at 3 of 3 seats and near 50 open jobs: an agreement started today fills the room that is left, and its
+    // page shows generation held at the plan limit (SPEC 8.3: the demo shows limit handling).
+    private static readonly SeedAgreement[] HarborPineAgreements =
+    [
+        new("Weekly lawn care", Recurrence.Weekly([DayOfWeek.Monday, DayOfWeek.Thursday]), 0, "leo@harborpine.example", 85m, 60),
+    ];
 
     public static IReadOnlyList<string> Emails { get; } = [.. People.Select(u => u.Email)];
 
@@ -122,7 +166,8 @@ public sealed partial class DemoSeeder(
                 continue;
             }
 
-            var user = new AppUser { UserName = seed.Email, Email = seed.Email, DisplayName = seed.DisplayName, CreatedAt = now };
+            // Demo accounts count as verified (SPEC-V2 4.1): the addresses are fictional and the demo sends no email.
+            var user = new AppUser { UserName = seed.Email, Email = seed.Email, EmailConfirmed = true, DisplayName = seed.DisplayName, CreatedAt = now };
             var result = await users.CreateAsync(user, password);
             if (!result.Succeeded)
             {
@@ -135,10 +180,10 @@ public sealed partial class DemoSeeder(
         }
 
         var created = 0;
-        foreach (var (organization, clients, archivedEvery, jobs, firstDay, span) in new[]
+        foreach (var (organization, clients, archivedEvery, jobs, firstDay, span, agreements) in new[]
         {
-            (Brightline, DemoClients.CleaningCompany(), 8, 150, -118, 147),
-            (HarborPine, DemoClients.Landscaper(), 12, 70, -36, 70),
+            (Brightline, DemoClients.CleaningCompany(), 8, 150, -118, 147, BrightlineAgreements),
+            (HarborPine, DemoClients.Landscaper(), 12, 70, -36, 70, HarborPineAgreements),
         })
         {
             if (await db.Organizations.AnyAsync(o => o.Slug == organization.Slug, cancellationToken))
@@ -146,7 +191,7 @@ public sealed partial class DemoSeeder(
                 continue;
             }
 
-            var steps = DemoPlan.For(organization, clients, archivedEvery, jobs, firstDay, span, now);
+            var steps = DemoPlan.For(organization, clients, archivedEvery, jobs, firstDay, span, now, agreements);
             await SeedOrganizationAsync(organization, clients, steps, ids, now, cancellationToken);
             created++;
         }
@@ -177,6 +222,8 @@ public sealed partial class DemoSeeder(
         {
             plain.Organizations.Add(organization);
             await plain.SaveChangesAsync(cancellationToken);
+            // Like any organization, it gets its daily digest of overdue jobs (M20).
+            await new RecurringWork(plain).ScheduleDigestAsync(organization.Id, DigestSchedule.Next(organization.TimeZone, now), cancellationToken);
         }
 
         try
@@ -198,6 +245,7 @@ public sealed partial class DemoSeeder(
             var roles = seed.People.ToDictionary(p => p.Email, p => p.Role, StringComparer.Ordinal);
             var clientIds = new Guid[clients.Count];
             var jobIds = new Dictionary<int, Guid>();
+            var agreementIds = new Dictionary<int, Guid>();
             var names = new Dictionary<Guid, string>();
             foreach (var person in seed.People)
             {
@@ -209,7 +257,18 @@ public sealed partial class DemoSeeder(
                 clock.Now = step.At;
                 var actorId = ids[step.ActorEmail];
                 var role = roles[step.ActorEmail];
-                await using var context = Context(organization.Id, actorId, role, clock);
+                var tenant = new TenantContext();
+                if (step is GenerateVisitsStep)
+                {
+                    tenant.EnterAsSystem(organization.Id);
+                }
+                else
+                {
+                    tenant.Enter(organization.Id, actorId, role);
+                }
+
+                // Months of replayed history notify nobody; the portal story below, which happens "today", does (M20).
+                await using var context = new AppDbContext(options, tenant, clock) { NotifyNothing = true };
                 switch (step)
                 {
                     case CreateClientStep create:
@@ -234,18 +293,87 @@ public sealed partial class DemoSeeder(
                             plan.Priority,
                             plan.ScheduledOn,
                             plan.DueOn,
-                            plan.QuotedAmount);
+                            plan.QuotedAmount,
+                            plan.EstimatedMinutes);
                         var job = Job.Create(organization.Id, tracked.TakeJobNumber(), details, JobActor.From(actorId, role), names, step.At);
                         context.Jobs.Add(job);
                         jobIds[plan.Job] = job.Id;
                         break;
                     case MoveJobStep move:
-                        (await context.Jobs.SingleAsync(j => j.Id == jobIds[move.Job], cancellationToken))
-                            .TransitionTo(move.To, JobActor.From(actorId, role), move.Reason, step.At);
+                        var moving = await context.Jobs.Include(j => j.Checklist).SingleAsync(j => j.Id == jobIds[move.Job], cancellationToken);
+                        if (move.To == JobStatus.Completed && seed.Slug == BrightlineSlug && step.At >= now - PhotosSince)
+                        {
+                            var actor = JobActor.From(actorId, role);
+                            foreach (var (text, required) in JobChecklist)
+                            {
+                                var item = moving.AddChecklistItem(ChecklistEntry.Validate(text, required), actor, step.At.AddMinutes(-90));
+                                moving.ChangeChecklistItem(item.Id, new ChecklistChange(null, null, true, null), actor, step.At.AddMinutes(-20));
+                            }
+
+                            await AddPhotoAsync(context, moving, actor, step.At.AddMinutes(-10), cancellationToken);
+                        }
+
+                        moving.TransitionTo(move.To, JobActor.From(actorId, role), move.Reason, step.At);
+                        break;
+                    case CreateAgreementStep create:
+                        var home = await context.Organizations.SingleAsync(o => o.Id == organization.Id, cancellationToken);
+                        var agreement = Agreement.Create(
+                            organization.Id,
+                            clientIds[create.Client],
+                            AgreementTemplate.Validate(
+                                create.Plan.Title,
+                                null,
+                                ids[create.Plan.AssigneeEmail],
+                                JobPriority.Normal,
+                                create.Plan.QuotedAmount,
+                                create.Plan.EstimatedMinutes,
+                                seed.Slug == BrightlineSlug ? VisitChecklist : null),
+                            new Schedule(create.Plan.Recurrence, create.StartsOn, null, null),
+                            home.TodayAt(step.At),
+                            actorId,
+                            names,
+                            step.At);
+                        context.Agreements.Add(agreement);
+                        agreementIds[create.Agreement] = agreement.Id;
+                        await Generator(context, tenant, clock).GenerateAsync(home, [agreement], cancellationToken);
+                        await new RecurringWork(context).EnsureDailyGenerationAsync(organization.Id, VisitGenerator.NextDailyRun(home, step.At), cancellationToken);
+                        break;
+                    case CompleteVisitStep visit:
+                        // Absent only when the plan's open-jobs limit left it out (Harbor & Pine is on Free): nothing to do then.
+                        if (await context.Jobs.Include(j => j.Checklist).SingleOrDefaultAsync(j => j.AgreementId == agreementIds[visit.Agreement] && j.OccurrenceOn == visit.Date, cancellationToken) is not { } done)
+                        {
+                            break;
+                        }
+
+                        var worker = JobActor.From(actorId, role);
+                        done.TransitionTo(JobStatus.InProgress, worker, null, step.At.AddHours(-2));
+                        // The checklist copied from the agreement is worked through before the visit is completed (M19).
+                        foreach (var item in done.OrderedChecklist())
+                        {
+                            done.ChangeChecklistItem(item.Id, new ChecklistChange(null, null, true, null), worker, step.At.AddMinutes(-30 + (item.Position * 5)));
+                        }
+
+                        if (step.At >= now - PhotosSince)
+                        {
+                            await AddPhotoAsync(context, done, worker, step.At.AddMinutes(-5), cancellationToken);
+                        }
+
+                        done.TransitionTo(JobStatus.Completed, worker, null, step.At);
+                        break;
+                    case GenerateVisitsStep:
+                        var current = await context.Organizations.SingleAsync(o => o.Id == organization.Id, cancellationToken);
+                        var active = await context.Agreements.Where(a => a.Status == AgreementStatus.Active).ToListAsync(cancellationToken);
+                        await Generator(context, tenant, clock).GenerateAsync(current, active, cancellationToken);
                         break;
                 }
 
                 await context.SaveChangesAsync(cancellationToken);
+            }
+
+            if (seed.Slug == BrightlineSlug)
+            {
+                clock.Now = now;
+                await SeedPortalAsync(organization, ids[owner.Email], clock, cancellationToken);
             }
 
             LogSeededOrganization(logger, seed.Slug, steps.Count);
@@ -258,6 +386,27 @@ public sealed partial class DemoSeeder(
             throw;
         }
     }
+
+    /// <summary>A generated picture, processed and stored exactly like an upload (M19).</summary>
+    private async Task AddPhotoAsync(AppDbContext context, Job job, JobActor actor, DateTimeOffset at, CancellationToken cancellationToken)
+    {
+        var processed = photos.Process(DemoPhotos.For(job.Number));
+        var extension = PhotoRules.Extension(processed.Format);
+        var stored = new StoredPhoto(
+            FileKeys.New(job.OrganizationId, extension),
+            FileKeys.New(job.OrganizationId, extension),
+            PhotoRules.ContentType(processed.Format),
+            processed.Bytes,
+            processed.Width,
+            processed.Height);
+        await files.WriteAsync(stored.StorageKey, processed.Image, cancellationToken);
+        await files.WriteAsync(stored.ThumbnailKey, processed.Thumbnail, cancellationToken);
+        context.Attachments.Add(job.AddPhoto(stored, photosOnJob: 0, actor, at));
+    }
+
+    /// <summary>The application's generator over a seed context, so seeded visits follow the same rules as real ones.</summary>
+    private VisitGenerator Generator(AppDbContext context, TenantContext tenant, TimeProvider clock) =>
+        new(context, new PlanLimitsCheck(context, tenant, clock), new JobViews(context, tenant, identity, clock), clock);
 
     /// <summary>A context working in the organization as this person, writing at the seed clock's time.</summary>
     private AppDbContext Context(Guid organizationId, Guid userId, Role role, SeedClock clock)

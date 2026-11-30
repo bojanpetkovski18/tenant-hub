@@ -25,6 +25,25 @@ export const routes: Routes = [
         loadComponent: () => import('./features/auth/sign-up-page').then((m) => m.SignUpPage),
       },
       {
+        path: 'forgot-password',
+        title: 'Reset your password',
+        loadComponent: () =>
+          import('./features/auth/forgot-password-page').then((m) => m.ForgotPasswordPage),
+      },
+      {
+        // Like the invitation links below, the token is in the fragment (D028). Open whoever is signed in.
+        path: 'reset-password',
+        title: 'Choose a new password',
+        loadComponent: () =>
+          import('./features/auth/reset-password-page').then((m) => m.ResetPasswordPage),
+      },
+      {
+        path: 'verify-email',
+        title: 'Confirm your email address',
+        loadComponent: () =>
+          import('./features/auth/verify-email-page').then((m) => m.VerifyEmailPage),
+      },
+      {
         // The token is in the fragment (/invite#…), never in the path (D028). Open to guests and signed-in users.
         path: 'invite',
         title: 'Accept invitation',
@@ -44,6 +63,16 @@ export const routes: Routes = [
         title: 'Account',
         canActivate: [authGuard],
         loadComponent: () => import('./features/account/account-page').then((m) => m.AccountPage),
+      },
+      {
+        // Linked from every notification email (M20).
+        path: 'account/notifications',
+        title: 'Notifications',
+        canActivate: [authGuard],
+        loadComponent: () =>
+          import('./features/notifications/notification-preferences-page').then(
+            (m) => m.NotificationPreferencesPage,
+          ),
       },
     ],
   },
@@ -104,6 +133,41 @@ export const routes: Routes = [
           import('./features/clients/client-form-page').then((m) => m.ClientFormPage),
       },
       {
+        path: 'board',
+        title: 'Board',
+        loadComponent: () => import('./features/board/board-page').then((m) => m.BoardPage),
+      },
+      {
+        path: 'agreements',
+        title: 'Agreements',
+        loadComponent: () =>
+          import('./features/agreements/agreements-list-page').then((m) => m.AgreementsListPage),
+      },
+      {
+        path: 'agreements/new',
+        title: 'New agreement',
+        loadComponent: () =>
+          import('./features/agreements/agreement-form-page').then((m) => m.AgreementFormPage),
+      },
+      {
+        path: 'agreements/:id',
+        title: 'Agreement',
+        loadComponent: () =>
+          import('./features/agreements/agreement-detail-page').then((m) => m.AgreementDetailPage),
+      },
+      {
+        path: 'agreements/:id/edit',
+        title: 'Edit agreement',
+        loadComponent: () =>
+          import('./features/agreements/agreement-form-page').then((m) => m.AgreementFormPage),
+      },
+      {
+        path: 'requests',
+        title: 'Requests',
+        loadComponent: () =>
+          import('./features/requests/requests-page').then((m) => m.RequestsPage),
+      },
+      {
         path: 'members',
         title: 'Members',
         loadComponent: () => import('./features/members/members-page').then((m) => m.MembersPage),
@@ -114,12 +178,23 @@ export const routes: Routes = [
         loadComponent: () => import('./features/audit/audit-page').then((m) => m.AuditLogPage),
       },
       {
+        path: 'settings/integrations',
+        title: 'Integrations',
+        loadComponent: () =>
+          import('./features/settings/integrations-page').then((m) => m.IntegrationsPage),
+      },
+      {
         path: 'settings',
         title: 'Settings',
         loadComponent: () =>
           import('./features/settings/settings-page').then((m) => m.SettingsPage),
       },
     ],
+  },
+  {
+    // The client portal: its own area, layout and session (SPEC-V2 4.4, D040), loaded only when opened.
+    path: 'portal/:slug',
+    loadChildren: () => import('./features/portal/portal.routes').then((m) => m.portalRoutes),
   },
   {
     path: '**',

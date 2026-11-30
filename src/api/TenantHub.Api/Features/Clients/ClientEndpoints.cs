@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using TenantHub.Api.Common.Auth;
 using TenantHub.Api.Common.Tenancy;
 using TenantHub.Application.Clients;
 using TenantHub.Application.Paging;
@@ -42,6 +43,7 @@ public static class ClientEndpoints
                 var filter = Enum.TryParse<ClientStatusFilter>(status, ignoreCase: true, out var parsed) ? parsed : ClientStatusFilter.Active;
                 return TypedResults.Ok(await query.HandleAsync(new ListClientsRequest(q, filter, sort, PageRequest.From(page, pageSize)), ct));
             })
+            .AllowApiKey()
             .RequirePermission(Permissions.ClientsRead);
 
         clients.MapPost("/", async (ClientRequest request, HttpContext context, ClientCommands commands, CancellationToken ct) =>
@@ -49,14 +51,17 @@ public static class ClientEndpoints
                 var client = await commands.CreateAsync(request.ToInput(), ct);
                 return TypedResults.Created($"{context.Request.Path.Value!.TrimEnd('/')}/{client.Id}", client);
             })
+            .AllowApiKey()
             .RequirePermission(Permissions.ClientsWrite);
 
         clients.MapGet("/{id:guid}", async (Guid id, GetClientQuery query, CancellationToken ct) =>
                 TypedResults.Ok(await query.HandleAsync(id, ct)))
+            .AllowApiKey()
             .RequirePermission(Permissions.ClientsRead);
 
         clients.MapPut("/{id:guid}", async (Guid id, UpdateClientRequest request, ClientCommands commands, CancellationToken ct) =>
                 TypedResults.Ok(await commands.UpdateAsync(id, request.Version, request.ToInput(), ct)))
+            .AllowApiKey()
             .RequirePermission(Permissions.ClientsWrite);
 
         clients.MapPost("/{id:guid}/archive", async (Guid id, ClientCommands commands, CancellationToken ct) =>
@@ -74,6 +79,30 @@ public static class ClientEndpoints
             })
             .RequirePermission(Permissions.ClientsDelete);
 
+        // Portal contacts (SPEC-V2 5.3): everyone who reads clients sees them; Owners and Admins add and remove them.
+        clients.MapGet("/{id:guid}/contacts", async (Guid id, ContactCommands contacts, CancellationToken ct) =>
+                TypedResults.Ok(await contacts.ListAsync(id, ct)))
+            .RequirePermission(Permissions.ClientsRead);
+
+        clients.MapPost("/{id:guid}/contacts", async (Guid id, AddContactRequest request, HttpContext context, ContactCommands contacts, CancellationToken ct) =>
+            {
+                var contact = await contacts.AddAsync(id, request.Name, request.Email, ct);
+                return TypedResults.Created($"/api/orgs/{context.Request.RouteValues["orgId"]}/contacts/{contact.Id}", contact);
+            })
+            .RequirePermission(Permissions.PortalManage);
+
+        // The contact's own id is enough: it belongs to one client, and the tenant filter keeps it in this organization.
+        app.MapTenantGroup().WithTags("Clients").MapDelete("/contacts/{id:guid}", async (Guid id, ContactCommands contacts, CancellationToken ct) =>
+            {
+                await contacts.RemoveAsync(id, ct);
+                return TypedResults.NoContent();
+            })
+            .RequirePermission(Permissions.PortalManage);
+
         return app;
     }
 }
+
+public sealed record AddContactRequest(
+    [property: Required(AllowEmptyStrings = true), MaxLength(500)] string Name,
+    [property: Required(AllowEmptyStrings = true), MaxLength(500)] string Email);

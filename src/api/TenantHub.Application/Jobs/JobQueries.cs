@@ -22,7 +22,8 @@ public sealed record JobListItem(
     DateOnly? ScheduledOn,
     DateOnly? DueOn,
     bool IsOverdue,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    Guid? AgreementId);
 
 /// <summary>
 /// The list filters of US-33. <see cref="Assignee"/> is a user id, <c>me</c> or <c>none</c>; unknown text is ignored,
@@ -39,7 +40,8 @@ public sealed record ListJobsRequest(
     DateOnly? DueTo,
     DateOnly? CompletedFrom,
     string? Sort,
-    PageRequest Paging);
+    PageRequest Paging,
+    Guid? AgreementId = null);
 
 /// <summary>
 /// The jobs list (US-33): search, filters, sort and paging, all in SQL. Sorting comes from a fixed allow-list; an
@@ -55,6 +57,58 @@ public sealed partial class ListJobsQuery(IAppDbContext db, ITenantContext tenan
     public async Task<PagedList<JobListItem>> HandleAsync(ListJobsRequest request, CancellationToken cancellationToken)
     {
         var today = await views.TodayAsync(cancellationToken);
+        var jobs = await FilteredAsync(request, today, cancellationToken);
+
+        var total = await jobs.CountAsync(cancellationToken);
+        var sorted = Sorted(jobs, request.Sort);
+
+        var rows = await sorted
+            .Skip(request.Paging.Skip)
+            .Take(request.Paging.PageSize)
+            .Select(j => new
+            {
+                j.Id,
+                j.Number,
+                j.Title,
+                j.ClientId,
+                ClientName = db.Clients.Where(c => c.Id == j.ClientId).Select(c => c.Name).FirstOrDefault(),
+                j.AssigneeUserId,
+                j.Status,
+                j.Priority,
+                j.ScheduledOn,
+                j.DueOn,
+                IsOverdue = j.DueOn < today && j.Status != JobStatus.Completed && j.Status != JobStatus.Cancelled,
+                j.UpdatedAt,
+                j.AgreementId,
+            })
+            .ToListAsync(cancellationToken);
+
+        var people = await identity.FindProfilesAsync([.. rows.Select(r => r.AssigneeUserId).OfType<Guid>().Distinct()], cancellationToken);
+        var items = rows
+            .Select(r => new JobListItem(
+                r.Id,
+                r.Number,
+                Job.FormatNumber(r.Number),
+                r.Title,
+                r.ClientId,
+                r.ClientName ?? "Unknown client",
+                r.AssigneeUserId,
+                r.AssigneeUserId is { } id ? people.GetValueOrDefault(id)?.DisplayName ?? "A former member" : null,
+                r.Status,
+                r.Priority,
+                r.ScheduledOn,
+                r.DueOn,
+                r.IsOverdue,
+                r.UpdatedAt,
+                r.AgreementId))
+            .ToList();
+
+        return new PagedList<JobListItem>(items, request.Paging.Page, request.Paging.PageSize, total);
+    }
+
+    /// <summary>The list's filters (US-33) as a query, without sorting or paging; the CSV export applies the same ones.</summary>
+    public async Task<IQueryable<Job>> FilteredAsync(ListJobsRequest request, DateOnly today, CancellationToken cancellationToken)
+    {
         var jobs = db.Jobs.AsNoTracking();
 
         if (request.Statuses.Count > 0)
@@ -86,6 +140,12 @@ public sealed partial class ListJobsQuery(IAppDbContext db, ITenantContext tenan
         if (request.ClientId is { } clientId)
         {
             jobs = jobs.Where(j => j.ClientId == clientId);
+        }
+
+        // The visits of one agreement (SPEC-V2 4.2), from its page.
+        if (request.AgreementId is { } agreementId)
+        {
+            jobs = jobs.Where(j => j.AgreementId == agreementId);
         }
 
         if (request.Overdue)
@@ -120,50 +180,11 @@ public sealed partial class ListJobsQuery(IAppDbContext db, ITenantContext tenan
 #pragma warning restore CA1304, CA1311, CA1862
         }
 
-        var total = await jobs.CountAsync(cancellationToken);
-        var sorted = Sort(jobs, request.Sort);
-
-        var rows = await sorted
-            .Skip(request.Paging.Skip)
-            .Take(request.Paging.PageSize)
-            .Select(j => new
-            {
-                j.Id,
-                j.Number,
-                j.Title,
-                j.ClientId,
-                ClientName = db.Clients.Where(c => c.Id == j.ClientId).Select(c => c.Name).FirstOrDefault(),
-                j.AssigneeUserId,
-                j.Status,
-                j.Priority,
-                j.ScheduledOn,
-                j.DueOn,
-                IsOverdue = j.DueOn < today && j.Status != JobStatus.Completed && j.Status != JobStatus.Cancelled,
-                j.UpdatedAt,
-            })
-            .ToListAsync(cancellationToken);
-
-        var people = await identity.FindProfilesAsync([.. rows.Select(r => r.AssigneeUserId).OfType<Guid>().Distinct()], cancellationToken);
-        var items = rows
-            .Select(r => new JobListItem(
-                r.Id,
-                r.Number,
-                Job.FormatNumber(r.Number),
-                r.Title,
-                r.ClientId,
-                r.ClientName ?? "Unknown client",
-                r.AssigneeUserId,
-                r.AssigneeUserId is { } id ? people.GetValueOrDefault(id)?.DisplayName ?? "A former member" : null,
-                r.Status,
-                r.Priority,
-                r.ScheduledOn,
-                r.DueOn,
-                r.IsOverdue,
-                r.UpdatedAt))
-            .ToList();
-
-        return new PagedList<JobListItem>(items, request.Paging.Page, request.Paging.PageSize, total);
+        return jobs;
     }
+
+    /// <summary>The list's sort, from the fixed allow-list.</summary>
+    public static IQueryable<Job> Sorted(IQueryable<Job> jobs, string? sort) => Sort(jobs, sort);
 
     private static IQueryable<Job> Sort(IQueryable<Job> jobs, string? sort) =>
         (Sorts.Contains(sort) ? sort : DefaultSort) switch
@@ -193,7 +214,7 @@ public sealed class GetJobQuery(IAppDbContext db, JobViews views)
 {
     public async Task<JobView> HandleAsync(Guid id, CancellationToken cancellationToken)
     {
-        var job = await db.Jobs.AsNoTracking().SingleOrDefaultAsync(j => j.Id == id, cancellationToken)
+        var job = await db.Jobs.AsNoTracking().Include(j => j.Checklist).SingleOrDefaultAsync(j => j.Id == id, cancellationToken)
             ?? throw JobErrors.NotFound();
         return await views.ForAsync(job, cancellationToken);
     }

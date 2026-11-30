@@ -1,45 +1,10 @@
-import AxeBuilder from '@axe-core/playwright';
-import { type APIRequestContext, type Page, expect, test } from '@playwright/test';
+import { expect, test } from '@playwright/test';
+import { emailedLink, expectAccessible, newRun, password, signUp } from './support';
 
 // SPEC 10, criterion 10: the main journey through the real production image, with the email read from Mailpit.
 // Every run uses new people and organizations, so runs never depend on each other or on the seed.
 
-const mailpit = process.env['E2E_MAILPIT_URL'] ?? 'http://localhost:8026';
-const password = 'E2e-Journey-Pass-1!';
-const run = `${Date.now().toString(36)}${Math.floor(Math.random() * 1000)}`;
-
-/** No serious or critical axe findings on the page as it is now. */
-async function expectAccessible(page: Page, where: string): Promise<void> {
-  const { violations } = await new AxeBuilder({ page }).analyze();
-  const serious = violations.filter((v) => v.impact === 'serious' || v.impact === 'critical');
-  expect(serious.map((v) => `${v.id}: ${v.nodes[0]?.target.join(' ')}`), `axe on ${where}`).toEqual([]);
-}
-
-async function signUp(page: Page, name: string, email: string, organization: string): Promise<string> {
-  await page.goto('/sign-up');
-  await expectAccessible(page, 'sign up');
-  await page.getByLabel('Your name').fill(name);
-  await page.getByLabel('Email').fill(email);
-  await page.getByLabel('Password', { exact: true }).fill(password);
-  await page.getByLabel('Organization name').fill(organization);
-  await page.getByRole('button', { name: /create/i }).click();
-  await page.waitForURL(/\/o\/[^/]+\/dashboard$/);
-  await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
-  return new URL(page.url()).pathname.split('/')[2]!;
-}
-
-/** The invitation link from the email Mailpit caught for this address. */
-async function invitationLink(request: APIRequestContext, email: string): Promise<string> {
-  const search = `${mailpit}/api/v1/search?query=${encodeURIComponent(`to:"${email}"`)}`;
-  await expect
-    .poll(async () => (await (await request.get(search)).json()).messages_count, { timeout: 30_000 })
-    .toBeGreaterThan(0);
-  const { messages } = await (await request.get(search)).json();
-  const message = await (await request.get(`${mailpit}/api/v1/message/${messages[0].ID}`)).json();
-  const link = (message.Text as string).match(/https?:\/\/\S+\/invite#[\w-]+/)?.[0];
-  expect(link, 'invitation link in the email').toBeTruthy();
-  return link!;
-}
+const run = newRun();
 
 test('a team runs a job from sign-up to the audit log', async ({ browser }) => {
   const ownerEmail = `owner-${run}@e2e.example`;
@@ -49,6 +14,12 @@ test('a team runs a job from sign-up to the audit log', async ({ browser }) => {
   // 1. Sign up: a new account and its organization.
   const slug = await signUp(owner, 'Erin Owner', ownerEmail, `E2E Cleaning ${run}`);
   await expectAccessible(owner, 'dashboard');
+
+  // 1b. With email on, inviting needs a confirmed address (SPEC-V2 4.1): the banner asks, the emailed link confirms.
+  await expect(owner.getByRole('heading', { name: 'Confirm your email address' })).toBeVisible();
+  await owner.goto(await emailedLink(owner.request, ownerEmail, 'Confirm your email address', 'verify-email'));
+  await expect(owner.getByRole('heading', { name: 'Email address confirmed' })).toBeVisible();
+  await expectAccessible(owner, 'email confirmed');
 
   // 2. Invite a teammate as a Member.
   await owner.goto(`/o/${slug}/members`);
@@ -63,7 +34,7 @@ test('a team runs a job from sign-up to the audit log', async ({ browser }) => {
   await expect(owner.getByText(mateEmail)).toBeVisible();
 
   // 3. The teammate opens the emailed link in their own browser and joins.
-  const link = await invitationLink(owner.request, mateEmail);
+  const link = await emailedLink(owner.request, mateEmail, 'invited you', 'invite');
   const mate = await (await browser.newContext()).newPage();
   await mate.goto(link);
   await mate.getByLabel('Your name').fill('Mo Mate');

@@ -21,7 +21,11 @@ export type Permission =
   | 'jobs.create'
   | 'jobs.manage'
   | 'jobs.work'
-  | 'audit.read';
+  | 'audit.read'
+  | 'agreements.read'
+  | 'agreements.manage'
+  | 'portal.manage'
+  | 'integrations.manage';
 
 export interface Membership {
   readonly organizationId: string;
@@ -41,12 +45,16 @@ export interface Organization {
   readonly plan: 'free' | 'team' | 'business';
   readonly timeZone: string;
   readonly createdAt: string;
+  /** What the plan includes beyond its limits (SPEC-V2 4.8), e.g. "portal"; absent until the organization loads. */
+  readonly features?: readonly string[];
 }
 
 export interface SessionUser {
   readonly id: string;
   readonly email: string;
   readonly displayName: string;
+  /** False only while the account must still confirm its address (SPEC-V2 4.1): it cannot invite until then. */
+  readonly emailVerified: boolean;
   readonly memberships: readonly Membership[];
 }
 

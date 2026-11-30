@@ -1,6 +1,7 @@
 namespace TenantHub.Application.Abstractions;
 
-public sealed record EmailMessage(string To, string Subject, string TextBody, string HtmlBody);
+/// <summary>An email to one recipient. <c>MessageId</c> (an RFC 5322 Message-ID) is set when a repeat must be recognizable.</summary>
+public sealed record EmailMessage(string To, string Subject, string TextBody, string HtmlBody, string? MessageId = null);
 
 /// <summary>
 /// Outgoing email (D011). SMTP in development (Mailpit) and wherever configured; disabled on the public demo,
@@ -18,4 +19,17 @@ public interface IEmailSender
 public interface IAppLinks
 {
     string Invitation(string token);
+
+    string PasswordReset(string token);
+
+    string VerifyEmail(string token);
+
+    /// <summary>The organization's portal, where a contact asks for a sign-in link (SPEC-V2 4.4).</summary>
+    string Portal(string organizationSlug);
+
+    /// <summary>The one-time sign-in link; the token goes in the fragment (D028).</summary>
+    string PortalSignIn(string organizationSlug, string token);
+
+    /// <summary>A page of the app ("o/brightline/jobs/…"), for links in notification emails.</summary>
+    string App(string path);
 }
